@@ -85,6 +85,18 @@ impl Args {
         }
     }
 
+    /// `--key` / `--key true|on|yes|1` or `--key false|off|no|0`.
+    pub fn bool(&self, key: &str, default: bool) -> Result<bool, String> {
+        match self.opt(key) {
+            None => Ok(default),
+            Some(v) => match v.to_ascii_lowercase().as_str() {
+                "true" | "on" | "yes" | "1" => Ok(true),
+                "false" | "off" | "no" | "0" => Ok(false),
+                _ => Err(format!("--{key} expects on|off, got '{v}'")),
+            },
+        }
+    }
+
     pub fn f64(&self, key: &str, default: f64) -> Result<f64, String> {
         match self.opt(key) {
             None => Ok(default),

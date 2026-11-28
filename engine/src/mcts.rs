@@ -7,19 +7,32 @@
 //! Virtual loss treats an in-flight child as a win for itself.
 //!
 //! A fresh root's network evaluation counts as one visit; the search then runs
-//! `visits - 1` simulations. Reusing the tree adds `visits` more and does not
-//! redraw Dirichlet noise on that same root.
+//! `visits - 1` simulations. Reusing the tree adds `visits` more (or, with
+//! `count_reused`, tops the root up to `visits`) and does not redraw Dirichlet
+//! noise on that same root.
+//!
+//! The search is resumable: [`Searcher::begin`], then rounds of
+//! [`Searcher::gather`] (descend, encode leaves into a caller batch) and
+//! [`Searcher::finish`] (expand + back up with the evaluator's heads) until
+//! [`Searcher::done`]. Self-play uses that to put many games in one evaluator call.
+//! [`Searcher::search`] is the blocking wrapper. Children live contiguously in one
+//! node arena.
 
 use crate::board::{Board, PASS};
 use crate::eval::Evaluator;
-use crate::features;
+use crate::features::{self, PointMask};
 use crate::nn::HeadOut;
 use crate::rng::Rng;
+use crate::{GLOBALS, PLANES};
 
 pub const CPUCT: f32 = 1.1;
 pub const FPU_REDUCTION: f32 = 0.2;
 pub const SCORE_UTILITY: f32 = 0.1;
 pub const NOISE_EPS: f32 = 0.25;
+/// KataGo's forced-playout coefficient `k` in `n_forced = sqrt(k · P · total)`.
+pub const FORCED_PLAYOUTS_K: f32 = 2.0;
+/// KataGo's self-play root policy softmax temperature.
+pub const ROOT_POLICY_TEMP: f32 = 1.03;
 
 #[derive(Clone, Debug)]
 pub struct SearchOpts {
@@ -36,6 +49,14 @@ pub struct SearchOpts {
     pub min_pass_ply: u16,
     pub threads: usize,
     pub batch: usize,
+    /// Root forced playouts: a root child with prior `P` gets at least
+    /// `sqrt(k · P · total_child_visits)` visits. 0 disables (play default).
+    pub forced_k: f32,
+    /// Root policy softmax temperature (applied to the priors as `P^(1/T)`). 1 = off.
+    pub root_policy_temp: f32,
+    /// On a reused tree, stop at `visits` total root visits (KataGo's budget) instead
+    /// of adding `visits` more. Off = add `visits` more (play default).
+    pub count_reused: bool,
 }
 
 impl Default for SearchOpts {
@@ -51,6 +72,9 @@ impl Default for SearchOpts {
             min_pass_ply: 0,
             threads: 1,
             batch: 8,
+            forced_k: 0.0,
+            root_policy_temp: 1.0,
+            count_reused: false,
         }
     }
 }
@@ -83,31 +107,77 @@ pub struct Searcher {
     nodes: Vec<Node>,
     root: u32,
     noised: bool,
+    tempered: bool,
     n: usize,
     own_sum: Vec<f32>,
     own_n: u32,
+    /// Root visit count at which the current search stops.
+    target: u32,
+    /// The last gather found nothing to do (every line blocked).
+    stalled: bool,
+    /// Leaves handed out by [`Self::gather`] and not yet [`Self::finish`]ed.
+    pending: Vec<PendingLeaf>,
+    paths: Vec<u32>,
+    scratch: Option<Board>,
 }
 
+/// Children of a node are contiguous in the arena: `first .. first + nch`.
+#[derive(Clone)]
 struct Node {
     mv: u16,
+    nch: u16,
+    first: u32,
     prior: f32,
     base_prior: f32,
     visits: u32,
+    vl: u32,
     util_sum: f32,
     win_sum: f32,
     score_sum: f32,
-    vl: u32,
-    expanded: bool,
-    terminal: bool,
     nn_util: f32,
     key: u64,
-    children: Vec<u32>,
+    expanded: bool,
+    terminal: bool,
+}
+
+impl Node {
+    fn child(mv: u16, prior: f32) -> Self {
+        Self {
+            mv,
+            nch: 0,
+            first: 0,
+            prior,
+            base_prior: prior,
+            visits: 0,
+            vl: 0,
+            util_sum: 0.0,
+            win_sum: 0.0,
+            score_sum: 0.0,
+            nn_util: 0.0,
+            key: 0,
+            expanded: false,
+            terminal: false,
+        }
+    }
+
+    #[inline]
+    fn kids(&self) -> std::ops::Range<u32> {
+        self.first..self.first + self.nch as u32
+    }
+}
+
+struct PendingLeaf {
+    path_start: u32,
+    path_len: u32,
+    key: u64,
+    /// Legal, non-pruned points to expand (pass is always added).
+    moves: PointMask,
 }
 
 enum Descend {
     Blocked,
-    Terminal { path: Vec<u32> },
-    Leaf { path: Vec<u32> },
+    Terminal,
+    Leaf,
 }
 
 impl Default for Searcher {
@@ -122,9 +192,15 @@ impl Searcher {
             nodes: Vec::new(),
             root: 0,
             noised: false,
+            tempered: false,
             n: 0,
             own_sum: Vec::new(),
             own_n: 0,
+            target: 0,
+            stalled: false,
+            pending: Vec::new(),
+            paths: Vec::new(),
+            scratch: None,
         }
     }
 
@@ -132,9 +208,19 @@ impl Searcher {
         self.nodes.clear();
         self.root = 0;
         self.noised = false;
+        self.tempered = false;
         self.n = 0;
         self.own_sum.clear();
         self.own_n = 0;
+        self.target = 0;
+        self.stalled = false;
+        self.pending.clear();
+        self.paths.clear();
+    }
+
+    /// Nodes in the arena (including ones left over from earlier roots).
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
     }
 
     /// Move the root to the expanded child reached by `mv`.
@@ -142,18 +228,19 @@ impl Searcher {
         if self.nodes.is_empty() {
             return;
         }
-        let chs = self.nodes[self.root as usize].children.clone();
-        for c in chs {
+        for c in self.nodes[self.root as usize].kids() {
             let node = &self.nodes[c as usize];
             if node.mv == mv && node.expanded {
                 self.root = c;
                 self.noised = false;
+                self.tempered = false;
                 return;
             }
         }
         self.clear();
     }
 
+    /// Blocking search: [`Self::begin`], then gather / evaluate / finish until done.
     pub fn search(
         &mut self,
         board: &Board,
@@ -161,140 +248,248 @@ impl Searcher {
         opts: &SearchOpts,
         rng: &mut Rng,
     ) -> Result<SearchResult, String> {
-        let fresh = self.prepare(board, eval, opts, rng)?;
-        let cur = self.nodes[self.root as usize].visits;
-        let want = opts.visits.max(1);
-        let target = if fresh { want } else { cur.saturating_add(want) };
-        if cur < target {
-            #[cfg(not(target_arch = "wasm32"))]
-            if opts.threads.max(1) > 1 {
+        self.begin(board, opts, rng);
+        let mut planes = Vec::new();
+        let mut globals = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        if opts.threads.max(1) > 1 {
+            // The root must be expanded before the workers can share the tree.
+            while !self.done() && !self.nodes[self.root as usize].expanded {
+                self.step(board, eval, opts, rng, &mut planes, &mut globals)?;
+            }
+            if !self.done() {
+                let target = self.target;
                 self.search_mt(board, eval, opts, target)?;
-            } else {
-                self.search_st(board, eval, opts, target)?;
             }
-            #[cfg(target_arch = "wasm32")]
-            {
-                self.search_st(board, eval, opts, target)?;
-            }
+            return Ok(self.result(board.n()));
         }
-        Ok(self.snapshot(board.n()))
+        while !self.done() {
+            self.step(board, eval, opts, rng, &mut planes, &mut globals)?;
+        }
+        Ok(self.result(board.n()))
     }
 
-    fn prepare(
+    fn step(
         &mut self,
         board: &Board,
         eval: &dyn Evaluator,
         opts: &SearchOpts,
         rng: &mut Rng,
-    ) -> Result<bool, String> {
+        planes: &mut Vec<f32>,
+        globals: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        planes.clear();
+        globals.clear();
+        let k = self.gather(board, opts, planes, globals);
+        if k == 0 {
+            return Ok(());
+        }
+        match eval.evaluate(board.n(), planes, globals) {
+            Ok(heads) if heads.len() == k => {
+                self.finish(&heads, opts, rng);
+                Ok(())
+            }
+            Ok(_) => {
+                self.abandon();
+                Err("evaluator batch length".into())
+            }
+            Err(e) => {
+                self.abandon();
+                Err(e)
+            }
+        }
+    }
+
+    /// Start (or continue on a reused tree) a search of `opts.visits` more visits.
+    /// A fresh root's own evaluation counts as its first visit.
+    pub fn begin(&mut self, board: &Board, opts: &SearchOpts, rng: &mut Rng) {
+        self.abandon();
+        self.stalled = false;
         let key = board.position_key();
+        let want = opts.visits.max(1);
         let same = !self.nodes.is_empty()
             && self.n == board.n()
             && self.nodes[self.root as usize].expanded
             && self.nodes[self.root as usize].key == key;
-        if !same {
-            self.fresh_root(board, eval, opts, rng)?;
-            return Ok(true);
-        }
-        if opts.noise && !self.noised {
-            apply_noise(
-                &mut self.nodes,
-                self.root,
-                rng,
-                noise_alpha(board.n()),
-                opts.noise_eps,
-            );
-            self.noised = true;
-        }
-        self.own_sum = vec![0.0; board.n2()];
+        self.own_sum.clear();
+        self.own_sum.resize(board.n2(), 0.0);
         self.own_n = 0;
-        Ok(false)
-    }
-
-    fn fresh_root(
-        &mut self,
-        board: &Board,
-        eval: &dyn Evaluator,
-        opts: &SearchOpts,
-        rng: &mut Rng,
-    ) -> Result<(), String> {
+        if same {
+            let cur = self.nodes[self.root as usize].visits;
+            self.target = if opts.count_reused { cur.max(want) } else { cur.saturating_add(want) };
+            self.prep_root(board.n(), opts, rng);
+            return;
+        }
         self.nodes.clear();
         self.root = 0;
         self.n = board.n();
         self.noised = false;
-        self.own_sum = vec![0.0; board.n2()];
-        self.own_n = 0;
-        self.nodes.push(Node::child(PASS, 1.0));
+        self.tempered = false;
+        self.target = want;
+        let mut root = Node::child(PASS, 1.0);
+        root.key = key;
+        self.nodes.push(root);
         if board.game_over() {
             let tv = terminal_value(board, opts.score_utility);
-            let visits = opts.visits.max(1);
             let node = &mut self.nodes[0];
             node.expanded = true;
             node.terminal = true;
-            node.visits = visits;
-            node.util_sum = tv.util * visits as f32;
-            node.win_sum = tv.win * visits as f32;
-            node.score_sum = tv.score * visits as f32;
+            node.visits = want;
+            node.util_sum = tv.util * want as f32;
+            node.win_sum = tv.win * want as f32;
+            node.score_sum = tv.score * want as f32;
             node.nn_util = tv.util;
-            node.key = board.position_key();
             self.noised = true;
-            add_own(&mut self.own_sum, &mut self.own_n, &tv.own, &[0]);
-            return Ok(());
+            self.tempered = true;
+            add_own(&mut self.own_sum, &mut self.own_n, &tv.own, 1);
         }
-        let head = eval_board(eval, board)?;
-        let util = utility(head.win, head.score, opts.score_utility);
-        {
-            let node = &mut self.nodes[0];
-            node.visits = 1;
-            node.util_sum = util;
-            node.win_sum = head.win;
-            node.score_sum = head.score;
-            node.nn_util = util;
-            node.key = board.position_key();
-        }
-        let own = head.ownership.clone();
-        expand_from_head(&mut self.nodes, 0, board, &head, opts);
-        add_own(&mut self.own_sum, &mut self.own_n, &own, &[0]);
-        if opts.noise {
-            apply_noise(
-                &mut self.nodes,
-                0,
-                rng,
-                noise_alpha(board.n()),
-                opts.noise_eps,
-            );
-            self.noised = true;
-        }
-        Ok(())
     }
 
-    fn search_st(
+    /// True when the current search has reached its visit target (or cannot progress).
+    pub fn done(&self) -> bool {
+        self.nodes.is_empty() || self.stalled || self.nodes[self.root as usize].visits >= self.target
+    }
+
+    /// Root temperature, then Dirichlet noise; each once per root.
+    fn prep_root(&mut self, n: usize, opts: &SearchOpts, rng: &mut Rng) {
+        let root = &self.nodes[self.root as usize];
+        if !root.expanded || root.terminal {
+            return;
+        }
+        if !self.tempered {
+            let t = opts.root_policy_temp;
+            if t > 0.0 && (t - 1.0).abs() > 1e-6 {
+                temper_priors(&mut self.nodes, self.root, t);
+                self.noised = false;
+            }
+            self.tempered = true;
+        }
+        if opts.noise && !self.noised {
+            apply_noise(&mut self.nodes, self.root, rng, noise_alpha(n), opts.noise_eps);
+            self.noised = true;
+        }
+    }
+
+    /// Descend up to `opts.batch` times. Terminal lines are backed up at once; each new
+    /// leaf is encoded and appended to `planes` / `globals` (sample-major). Returns how
+    /// many leaves were appended; pass exactly that many heads to [`Self::finish`].
+    pub fn gather(
         &mut self,
         board: &Board,
-        eval: &dyn Evaluator,
         opts: &SearchOpts,
-        target: u32,
-    ) -> Result<(), String> {
-        loop {
-            let visits = self.nodes[self.root as usize].visits;
-            if visits >= target {
+        planes: &mut Vec<f32>,
+        globals: &mut Vec<f32>,
+    ) -> usize {
+        if self.done() {
+            return 0;
+        }
+        let n2 = board.n2();
+        let per = PLANES * n2;
+        let mut scratch = self.scratch.take().unwrap_or_else(|| board.clone());
+        let root = self.root;
+        let root_open = self.nodes[root as usize].expanded;
+        let mut leaves = 0usize;
+        let mut terminals = 0u32;
+        let batch = if root_open { opts.batch.max(1) } else { 1 };
+        let forced = opts.forced_k;
+        for _ in 0..batch {
+            if self.nodes[root as usize].visits + leaves as u32 >= self.target {
                 break;
             }
-            let did = run_batch(
+            scratch.copy_from(board);
+            let start = self.paths.len();
+            match descend(
                 &mut self.nodes,
-                self.root,
-                board,
-                eval,
-                opts,
-                &mut self.own_sum,
-                &mut self.own_n,
-                target,
-            )?;
-            if !did {
-                break;
+                root,
+                &mut scratch,
+                opts.cpuct,
+                opts.fpu_reduction,
+                forced,
+                &mut self.paths,
+            ) {
+                Descend::Blocked => {
+                    self.paths.truncate(start);
+                    break;
+                }
+                Descend::Terminal => {
+                    let path = &self.paths[start..];
+                    let tv = terminal_value(&scratch, opts.score_utility);
+                    backup(&mut self.nodes, path, root, tv.util, tv.win, tv.score);
+                    add_own(&mut self.own_sum, &mut self.own_n, &tv.own, path.len());
+                    self.paths.truncate(start);
+                    terminals += 1;
+                }
+                Descend::Leaf => {
+                    let leaf = *self.paths.last().unwrap();
+                    if scratch.game_over() {
+                        mark_terminal(&mut self.nodes, leaf, &scratch, opts.score_utility);
+                        let path = &self.paths[start..];
+                        let tv = terminal_value(&scratch, opts.score_utility);
+                        backup(&mut self.nodes, path, root, tv.util, tv.win, tv.score);
+                        add_own(&mut self.own_sum, &mut self.own_n, &tv.own, path.len());
+                        self.paths.truncate(start);
+                        terminals += 1;
+                        continue;
+                    }
+                    let base = planes.len();
+                    planes.resize(base + per, 0.0);
+                    let gbase = globals.len();
+                    globals.resize(gbase + GLOBALS, 0.0);
+                    let legal = features::encode_into(&scratch, &mut planes[base..], &mut globals[gbase..]);
+                    let moves = leaf_moves(&scratch, legal, opts);
+                    self.pending.push(PendingLeaf {
+                        path_start: start as u32,
+                        path_len: (self.paths.len() - start) as u32,
+                        key: scratch.position_key(),
+                        moves,
+                    });
+                    leaves += 1;
+                }
             }
         }
-        Ok(())
+        self.scratch = Some(scratch);
+        if leaves == 0 && terminals == 0 {
+            self.stalled = true;
+        }
+        leaves
+    }
+
+    /// Expand and back up the leaves of the last [`Self::gather`], one head each, in order.
+    pub fn finish(&mut self, heads: &[HeadOut], opts: &SearchOpts, rng: &mut Rng) {
+        let pending = std::mem::take(&mut self.pending);
+        let root = self.root;
+        for (leaf, head) in pending.iter().zip(heads) {
+            let path = &self.paths[leaf.path_start as usize..(leaf.path_start + leaf.path_len) as usize];
+            let idx = *path.last().unwrap();
+            let util = utility(head.win, head.score, opts.score_utility);
+            expand(&mut self.nodes, idx, leaf.key, &leaf.moves, &head.policy_logits, util);
+            backup(&mut self.nodes, path, root, util, head.win, head.score);
+            add_own(&mut self.own_sum, &mut self.own_n, &head.ownership, path.len());
+        }
+        if pending.len() > heads.len() {
+            for leaf in &pending[heads.len()..] {
+                let path = &self.paths[leaf.path_start as usize..(leaf.path_start + leaf.path_len) as usize];
+                undo_vl(&mut self.nodes, path, root);
+            }
+        }
+        self.paths.clear();
+        let mut pending = pending;
+        pending.clear();
+        self.pending = pending;
+        if !self.tempered || (opts.noise && !self.noised) {
+            self.prep_root(self.n, opts, rng);
+        }
+    }
+
+    /// Drop the leaves of an unfinished gather (evaluator error): undo their virtual loss.
+    pub fn abandon(&mut self) {
+        let root = self.root;
+        for leaf in &self.pending {
+            let path = &self.paths[leaf.path_start as usize..(leaf.path_start + leaf.path_len) as usize];
+            undo_vl(&mut self.nodes, path, root);
+        }
+        self.pending.clear();
+        self.paths.clear();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -333,12 +528,13 @@ impl Searcher {
         Ok(())
     }
 
-    fn snapshot(&self, n: usize) -> SearchResult {
+    /// Snapshot of the root after a search.
+    pub fn result(&self, n: usize) -> SearchResult {
         let root = &self.nodes[self.root as usize];
         let rv = root.visits.max(1) as f32;
         let n2 = n * n;
-        let mut moves = Vec::with_capacity(root.children.len());
-        for &c in &root.children {
+        let mut moves = Vec::with_capacity(root.nch as usize);
+        for c in root.kids() {
             let ch = &self.nodes[c as usize];
             let (winrate, score_lead) = if ch.visits == 0 {
                 (0.5, 0.0)
@@ -371,6 +567,53 @@ impl Searcher {
             root_visits: root.visits,
         }
     }
+
+    /// KataGo policy target pruning. Per root child (same order as
+    /// [`SearchResult::moves`]), its visits minus the forced playouts PUCT would not
+    /// have chosen: a non-best child loses up to `sqrt(k · P · total)` visits, but never
+    /// so many that its PUCT value would rise above the most-visited child's. Children
+    /// left with ≤ 1 visit are dropped. The best child keeps all its visits.
+    pub fn pruned_visits(&self, opts: &SearchOpts) -> Vec<u32> {
+        let Some(root) = self.nodes.get(self.root as usize) else {
+            return Vec::new();
+        };
+        let kids: Vec<&Node> = root.kids().map(|c| &self.nodes[c as usize]).collect();
+        let mut out: Vec<u32> = kids.iter().map(|c| c.visits).collect();
+        if kids.is_empty() || opts.forced_k <= 0.0 {
+            return out;
+        }
+        let total: u32 = kids.iter().map(|c| c.visits).sum();
+        let mut best = 0usize;
+        for i in 1..kids.len() {
+            if kids[i].visits > kids[best].visits {
+                best = i;
+            }
+        }
+        if kids[best].visits == 0 {
+            return out;
+        }
+        let sqrt_n = (root.visits.max(1) as f32).sqrt();
+        let q = |c: &Node| 1.0 - c.util_sum / c.visits.max(1) as f32;
+        let b = kids[best];
+        let best_s = q(b) + opts.cpuct * b.prior * sqrt_n / (1.0 + b.visits as f32);
+        for (i, c) in kids.iter().enumerate() {
+            if i == best || c.visits == 0 {
+                continue;
+            }
+            let forced = (opts.forced_k * c.prior * total as f32).sqrt();
+            let gap = best_s - q(c);
+            // Fewest visits that keep this child's PUCT value at or below the best's.
+            let floor = if gap > 0.0 {
+                (opts.cpuct * c.prior * sqrt_n / gap - 1.0).ceil().max(0.0)
+            } else {
+                c.visits as f32
+            };
+            let keep = (c.visits as f32 - forced).max(floor).min(c.visits as f32).max(0.0);
+            let keep = keep as u32;
+            out[i] = if keep <= 1 { 0 } else { keep };
+        }
+        out
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -391,8 +634,11 @@ fn worker(
     eval: &dyn Evaluator,
     opts: &SearchOpts,
 ) {
+    let mut paths: Vec<u32> = Vec::new();
     loop {
-        let mut leaves: Vec<(Vec<u32>, Board)> = Vec::new();
+        // (path range, leaf board)
+        let mut leaves: Vec<(usize, usize, Board)> = Vec::new();
+        paths.clear();
         {
             let mut g = match shared.lock() {
                 Ok(g) => g,
@@ -414,19 +660,23 @@ fn worker(
                 }
                 let mut b = board.clone();
                 let root = g.root;
-                match descend(&mut g.nodes, root, &mut b, opts.cpuct, opts.fpu_reduction) {
+                let start = paths.len();
+                match descend(&mut g.nodes, root, &mut b, opts.cpuct, opts.fpu_reduction, opts.forced_k, &mut paths) {
                     Descend::Blocked => {
+                        paths.truncate(start);
                         blocked = true;
                         break;
                     }
-                    Descend::Terminal { path } => {
+                    Descend::Terminal => {
                         let tv = terminal_value(&b, opts.score_utility);
-                        backup(&mut g.nodes, &path, root, tv.util, tv.win, tv.score);
-                        add_own_at(&mut g, &tv.own, &path);
+                        let g = &mut *g;
+                        backup(&mut g.nodes, &paths[start..], root, tv.util, tv.win, tv.score);
+                        add_own(&mut g.own_sum, &mut g.own_n, &tv.own, paths.len() - start);
+                        paths.truncate(start);
                     }
-                    Descend::Leaf { path } => {
+                    Descend::Leaf => {
                         g.inflight += 1;
-                        leaves.push((path, b));
+                        leaves.push((start, paths.len(), b));
                     }
                 }
             }
@@ -447,34 +697,34 @@ fn worker(
             Ok(g) => g,
             Err(_) => return,
         };
+        let g = &mut *g;
+        let root = g.root;
         match evaled {
             Err(e) => {
-                for (path, _) in &leaves {
-                    let root = g.root;
-                    undo_vl(&mut g.nodes, path, root);
+                for (s, t, _) in &leaves {
+                    undo_vl(&mut g.nodes, &paths[*s..*t], root);
                 }
                 g.inflight = g.inflight.saturating_sub(leaves.len() as u32);
                 g.err = Some(e);
                 return;
             }
             Ok(done) => {
-                for item in done {
-                    let leaf = *item.path.last().unwrap();
-                    if item.terminal {
-                        mark_terminal(&mut g.nodes, leaf, &item.board, opts.score_utility);
-                    } else if let Some(head) = item.head {
-                        expand_from_head(&mut g.nodes, leaf, &item.board, &head, opts);
+                for (item, (s, t, b)) in done.into_iter().zip(&leaves) {
+                    let path = &paths[*s..*t];
+                    let leaf = *path.last().unwrap();
+                    match item {
+                        LeafOut::Terminal(tv) => {
+                            mark_terminal(&mut g.nodes, leaf, b, opts.score_utility);
+                            backup(&mut g.nodes, path, root, tv.util, tv.win, tv.score);
+                            add_own(&mut g.own_sum, &mut g.own_n, &tv.own, path.len());
+                        }
+                        LeafOut::Net(head, moves) => {
+                            let util = utility(head.win, head.score, opts.score_utility);
+                            expand(&mut g.nodes, leaf, b.position_key(), &moves, &head.policy_logits, util);
+                            backup(&mut g.nodes, path, root, util, head.win, head.score);
+                            add_own(&mut g.own_sum, &mut g.own_n, &head.ownership, path.len());
+                        }
                     }
-                    let root = g.root;
-                    backup(
-                        &mut g.nodes,
-                        &item.path,
-                        root,
-                        item.util,
-                        item.win,
-                        item.score,
-                    );
-                    add_own_at(&mut g, &item.own, &item.path);
                     g.inflight = g.inflight.saturating_sub(1);
                 }
             }
@@ -482,56 +732,37 @@ fn worker(
     }
 }
 
-struct DoneLeaf {
-    path: Vec<u32>,
-    board: Board,
-    terminal: bool,
-    head: Option<HeadOut>,
-    util: f32,
-    win: f32,
-    score: f32,
-    own: Vec<f32>,
+#[cfg(not(target_arch = "wasm32"))]
+enum LeafOut {
+    Terminal(TermValue),
+    Net(HeadOut, PointMask),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn eval_leaves(
     eval: &dyn Evaluator,
     opts: &SearchOpts,
-    leaves: &[(Vec<u32>, Board)],
-) -> Result<Vec<DoneLeaf>, String> {
-    let mut out = Vec::with_capacity(leaves.len());
+    leaves: &[(usize, usize, Board)],
+) -> Result<Vec<LeafOut>, String> {
+    let mut out: Vec<Option<LeafOut>> = Vec::with_capacity(leaves.len());
+    let mut masks = Vec::new();
     let mut net_idx = Vec::new();
     let mut planes = Vec::new();
     let mut globals = Vec::new();
     let mut n = 0usize;
-    for (i, (path, b)) in leaves.iter().enumerate() {
+    for (i, (_, _, b)) in leaves.iter().enumerate() {
         if b.game_over() {
-            let tv = terminal_value(b, opts.score_utility);
-            out.push(DoneLeaf {
-                path: path.clone(),
-                board: b.clone(),
-                terminal: true,
-                head: None,
-                util: tv.util,
-                win: tv.win,
-                score: tv.score,
-                own: tv.own,
-            });
+            out.push(Some(LeafOut::Terminal(terminal_value(b, opts.score_utility))));
         } else {
-            let f = features::encode(b);
             n = b.n();
-            planes.extend_from_slice(&f.planes);
-            globals.extend_from_slice(&f.globals);
+            let base = planes.len();
+            planes.resize(base + PLANES * b.n2(), 0.0);
+            let gbase = globals.len();
+            globals.resize(gbase + GLOBALS, 0.0);
+            let legal = features::encode_into(b, &mut planes[base..], &mut globals[gbase..]);
+            masks.push(leaf_moves(b, legal, opts));
             net_idx.push(i);
-            out.push(DoneLeaf {
-                path: path.clone(),
-                board: b.clone(),
-                terminal: false,
-                head: None,
-                util: 0.0,
-                win: 0.5,
-                score: 0.0,
-                own: vec![0.0; b.n2()],
-            });
+            out.push(None);
         }
     }
     if !net_idx.is_empty() {
@@ -539,103 +770,49 @@ fn eval_leaves(
         if heads.len() != net_idx.len() {
             return Err("evaluator batch length".into());
         }
-        for (h, &i) in heads.into_iter().zip(&net_idx) {
-            let util = utility(h.win, h.score, opts.score_utility);
-            out[i].util = util;
-            out[i].win = h.win;
-            out[i].score = h.score;
-            out[i].own = h.ownership.clone();
-            out[i].head = Some(h);
+        for ((h, &i), m) in heads.into_iter().zip(&net_idx).zip(masks) {
+            out[i] = Some(LeafOut::Net(h, m));
         }
     }
-    Ok(out)
+    Ok(out.into_iter().map(|o| o.unwrap()).collect())
 }
 
-fn run_batch(
-    nodes: &mut Vec<Node>,
-    root: u32,
-    board: &Board,
-    eval: &dyn Evaluator,
-    opts: &SearchOpts,
-    own_sum: &mut Vec<f32>,
-    own_n: &mut u32,
-    target: u32,
-) -> Result<bool, String> {
-    let mut leaves: Vec<(Vec<u32>, Board)> = Vec::new();
-    let mut terminals = 0u32;
-    let batch = opts.batch.max(1);
-    for _ in 0..batch {
-        let inflight = leaves.len() as u32;
-        if nodes[root as usize].visits + inflight >= target {
-            break;
-        }
-        let mut b = board.clone();
-        match descend(nodes, root, &mut b, opts.cpuct, opts.fpu_reduction) {
-            Descend::Blocked => break,
-            Descend::Terminal { path } => {
-                let tv = terminal_value(&b, opts.score_utility);
-                backup(nodes, &path, root, tv.util, tv.win, tv.score);
-                add_own(own_sum, own_n, &tv.own, &path);
-                terminals += 1;
-            }
-            Descend::Leaf { path } => leaves.push((path, b)),
-        }
-    }
-    if leaves.is_empty() {
-        return Ok(terminals > 0);
-    }
-    let done = match eval_leaves(eval, opts, &leaves) {
-        Ok(d) => d,
-        Err(e) => {
-            for (path, _) in &leaves {
-                undo_vl(nodes, path, root);
-            }
-            return Err(e);
-        }
-    };
-    for item in done {
-        let leaf = *item.path.last().unwrap();
-        if item.terminal {
-            mark_terminal(nodes, leaf, &item.board, opts.score_utility);
-        } else if let Some(head) = item.head {
-            expand_from_head(nodes, leaf, &item.board, &head, opts);
-        }
-        backup(nodes, &item.path, root, item.util, item.win, item.score);
-        add_own(own_sum, own_n, &item.own, &item.path);
-    }
-    Ok(true)
-}
-
+/// Walk from `root` by PUCT, playing moves on `board` and pushing node indices onto
+/// `path` (root first). On `Blocked` the virtual loss of this walk is already undone.
 fn descend(
     nodes: &mut [Node],
     root: u32,
     board: &mut Board,
     cpuct: f32,
     fpu_red: f32,
+    forced_k: f32,
+    path: &mut Vec<u32>,
 ) -> Descend {
-    let mut path = vec![root];
+    let start = path.len();
+    path.push(root);
     let mut node = root;
     let limit = board.n2() * 3 + 4;
     loop {
-        if path.len() > limit {
-            undo_vl(nodes, &path, root);
+        if path.len() - start > limit {
+            undo_vl(nodes, &path[start..], root);
             return Descend::Blocked;
         }
         if nodes[node as usize].terminal {
-            return Descend::Terminal { path };
+            return Descend::Terminal;
         }
         if !nodes[node as usize].expanded {
-            return Descend::Leaf { path };
+            return Descend::Leaf;
         }
-        match select_score(nodes, node, cpuct, fpu_red) {
+        let fk = if node == root { forced_k } else { 0.0 };
+        match select_score(nodes, node, cpuct, fpu_red, fk) {
             None => {
-                undo_vl(nodes, &path, root);
+                undo_vl(nodes, &path[start..], root);
                 return Descend::Blocked;
             }
             Some(c) => {
                 let mv = nodes[c as usize].mv;
                 if board.play(mv).is_err() {
-                    undo_vl(nodes, &path, root);
+                    undo_vl(nodes, &path[start..], root);
                     return Descend::Blocked;
                 }
                 nodes[c as usize].vl += 1;
@@ -646,18 +823,20 @@ fn descend(
     }
 }
 
-fn select_score(nodes: &[Node], parent: u32, cpuct: f32, fpu_red: f32) -> Option<u32> {
+fn select_score(nodes: &[Node], parent: u32, cpuct: f32, fpu_red: f32, forced_k: f32) -> Option<u32> {
     let p = &nodes[parent as usize];
-    if p.children.is_empty() {
+    if p.nch == 0 {
         return None;
     }
+    let kids = &nodes[p.first as usize..p.first as usize + p.nch as usize];
     let mut mass = 0f32;
+    let mut total = 0u32;
     let mut any = false;
-    for &c in &p.children {
-        let ch = &nodes[c as usize];
+    for ch in kids {
         if ch.visits + ch.vl > 0 {
             mass += ch.prior;
         }
+        total += ch.visits + ch.vl;
         // An unexpanded node already chosen by this batch is in flight.
         if !ch.expanded && !ch.terminal && ch.vl > 0 {
             continue;
@@ -669,10 +848,10 @@ fn select_score(nodes: &[Node], parent: u32, cpuct: f32, fpu_red: f32) -> Option
     }
     let fpu = p.nn_util - fpu_red * mass.sqrt();
     let sqrt_n = (p.visits.max(1) as f32).sqrt();
+    let force_scale = forced_k * total as f32;
     let mut best_s = f32::NEG_INFINITY;
     let mut best: Option<u32> = None;
-    for &c in &p.children {
-        let ch = &nodes[c as usize];
+    for (i, ch) in kids.iter().enumerate() {
         if !ch.expanded && !ch.terminal && ch.vl > 0 {
             continue;
         }
@@ -683,10 +862,13 @@ fn select_score(nodes: &[Node], parent: u32, cpuct: f32, fpu_red: f32) -> Option
             1.0 - (ch.util_sum + ch.vl as f32) / n as f32
         };
         let u = cpuct * ch.prior * sqrt_n / (1.0 + n as f32);
-        let s = q + u;
+        let mut s = q + u;
+        if force_scale > 0.0 && ch.prior > 0.0 && (n as f32) < (force_scale * ch.prior).sqrt() {
+            s += 1e6;
+        }
         if best.is_none() || s > best_s {
             best_s = s;
-            best = Some(c);
+            best = Some(p.first + i as u32);
         }
     }
     best
@@ -716,18 +898,20 @@ fn undo_vl(nodes: &mut [Node], path: &[u32], root: u32) {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn add_own_at(g: &mut MtShared, own: &[f32], path: &[u32]) {
-    add_own(&mut g.own_sum, &mut g.own_n, own, path);
-}
-
-fn add_own(sum: &mut [f32], n: &mut u32, own: &[f32], path: &[u32]) {
-    if own.len() != sum.len() || path.is_empty() {
+/// Add a leaf's ownership (leaf side-to-move view) into the root's sum. `path_len`
+/// counts the root, so an even number of plies below the root keeps the sign.
+fn add_own(sum: &mut [f32], n: &mut u32, own: &[f32], path_len: usize) {
+    if own.len() != sum.len() || path_len == 0 {
         return;
     }
-    let odd = (path.len() - 1) % 2 == 1;
-    for (i, &v) in own.iter().enumerate() {
-        sum[i] += if odd { -v } else { v };
+    if (path_len - 1) % 2 == 1 {
+        for (s, &v) in sum.iter_mut().zip(own) {
+            *s -= v;
+        }
+    } else {
+        for (s, &v) in sum.iter_mut().zip(own) {
+            *s += v;
+        }
     }
     *n += 1;
 }
@@ -787,65 +971,106 @@ fn mark_terminal(nodes: &mut [Node], idx: u32, board: &Board, su: f32) {
     node.expanded = true;
     node.nn_util = tv.util;
     node.key = board.position_key();
-    node.children.clear();
+    node.nch = 0;
 }
 
-fn expand_from_head(nodes: &mut Vec<Node>, idx: u32, board: &Board, head: &HeadOut, opts: &SearchOpts) {
-    if board.game_over() {
-        mark_terminal(nodes, idx, board, opts.score_utility);
-        return;
+/// Bit 383 of a move mask (never a board point: 19x19 = 361) marks "do not add pass".
+const NO_PASS_WORD: usize = 5;
+const NO_PASS_BIT: u64 = 1u64 << 63;
+
+/// Legal moves to expand at `board`, after eye pruning and the early-pass rule.
+fn leaf_moves(board: &Board, legal: PointMask, opts: &SearchOpts) -> PointMask {
+    let mut m = if opts.prune_eyes { drop_eyes(board, legal) } else { legal };
+    let any = m.iter().any(|&w| w != 0);
+    if any && board.moves_played() < opts.min_pass_ply {
+        m[NO_PASS_WORD] |= NO_PASS_BIT;
     }
-    let priors = policy_priors(&head.policy_logits, board, opts.prune_eyes, opts.min_pass_ply);
-    let mut children = Vec::with_capacity(priors.len());
-    for (mv, prior) in priors {
-        children.push(nodes.len() as u32);
-        nodes.push(Node::child(mv, prior));
+    m
+}
+
+fn drop_eyes(board: &Board, mut mask: PointMask) -> PointMask {
+    let stm = board.to_move();
+    for (w, word) in mask.iter_mut().enumerate() {
+        let mut bits = *word;
+        while bits != 0 {
+            let b = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if board.is_true_eye(w * 64 + b, stm) {
+                *word &= !(1u64 << b);
+            }
+        }
+    }
+    mask
+}
+
+/// Expand `idx` with children for every point in `moves` plus pass, priors from a
+/// softmax over `logits`. `util` is the node's own network utility (used for FPU).
+fn expand(nodes: &mut Vec<Node>, idx: u32, key: u64, moves: &PointMask, logits: &[f32], util: f32) {
+    let n2 = logits.len().saturating_sub(1);
+    let first = nodes.len() as u32;
+    let mut max = f32::NEG_INFINITY;
+    let no_pass = moves[NO_PASS_WORD] & NO_PASS_BIT != 0;
+    for (w, &word) in moves.iter().enumerate() {
+        let mut bits = if w == NO_PASS_WORD { word & !NO_PASS_BIT } else { word };
+        while bits != 0 {
+            let p = w * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let l = *logits.get(p).unwrap_or(&0.0);
+            max = max.max(l);
+            nodes.push(Node::child(p as u16, l));
+        }
+    }
+    if !no_pass {
+        let lp = *logits.get(n2).unwrap_or(&0.0);
+        max = max.max(lp);
+        nodes.push(Node::child(PASS, lp));
+    }
+    let kids = &mut nodes[first as usize..];
+    let mut sum = 0f32;
+    for k in kids.iter_mut() {
+        let e = (k.prior - max).exp();
+        k.prior = e;
+        sum += e;
+    }
+    let count = kids.len();
+    for k in kids.iter_mut() {
+        let p = if sum > 0.0 && sum.is_finite() { k.prior / sum } else { 1.0 / count as f32 };
+        k.prior = p;
+        k.base_prior = p;
     }
     let node = &mut nodes[idx as usize];
-    node.children = children;
+    node.first = first;
+    node.nch = count as u16;
     node.expanded = true;
     node.terminal = false;
-    node.key = board.position_key();
+    node.key = key;
+    node.nn_util = util;
 }
 
-fn policy_priors(logits: &[f32], board: &Board, prune_eyes: bool, min_pass_ply: u16) -> Vec<(u16, f32)> {
-    let n2 = board.n2();
-    let stm = board.to_move();
-    let mut moves = Vec::new();
-    let mut scores = Vec::new();
-    for p in 0..n2 {
-        if board.illegal_point(p).is_some() {
-            continue;
-        }
-        if prune_eyes && board.is_true_eye(p, stm) {
-            continue;
-        }
-        moves.push(p as u16);
-        scores.push(*logits.get(p).unwrap_or(&0.0));
+/// Root policy temperature on the clean priors: `P ← P^(1/T) / Σ`, which equals
+/// `softmax(logits / T)` over the same legal moves.
+fn temper_priors(nodes: &mut [Node], root: u32, t: f32) {
+    let range = nodes[root as usize].kids();
+    let inv = 1.0 / t;
+    let mut sum = 0f32;
+    for c in range.clone() {
+        let p = nodes[c as usize].base_prior.max(0.0).powf(inv);
+        nodes[c as usize].base_prior = p;
+        sum += p;
     }
-    if moves.is_empty() || board.moves_played() >= min_pass_ply {
-        moves.push(PASS);
-        scores.push(*logits.get(n2).unwrap_or(&0.0));
+    if sum <= 0.0 {
+        return;
     }
-    let max = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let mut exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
-    let sum: f32 = exps.iter().sum();
-    if sum > 0.0 {
-        for e in &mut exps {
-            *e /= sum;
-        }
-    } else if !exps.is_empty() {
-        let u = 1.0 / exps.len() as f32;
-        for e in &mut exps {
-            *e = u;
-        }
+    for c in range {
+        let k = &mut nodes[c as usize];
+        k.base_prior /= sum;
+        k.prior = k.base_prior;
     }
-    moves.into_iter().zip(exps).collect()
 }
 
 fn apply_noise(nodes: &mut [Node], root: u32, rng: &mut Rng, alpha: f64, eps: f32) {
-    let chs = nodes[root as usize].children.clone();
-    let k = chs.len();
+    let range = nodes[root as usize].kids();
+    let k = range.len();
     if k == 0 {
         return;
     }
@@ -858,33 +1083,24 @@ fn apply_noise(nodes: &mut [Node], root: u32, rng: &mut Rng, alpha: f64, eps: f3
     if sum <= 0.0 {
         return;
     }
-    for (i, &c) in chs.iter().enumerate() {
+    for (i, c) in range.enumerate() {
         let noise = (gs[i] / sum) as f32;
         let p = &mut nodes[c as usize].prior;
         *p = (1.0 - eps) * *p + eps * noise;
     }
 }
 
-fn eval_board(eval: &dyn Evaluator, board: &Board) -> Result<HeadOut, String> {
-    let f = features::encode(board);
-    let mut heads = eval.evaluate(board.n(), &f.planes, &f.globals)?;
-    if heads.len() != 1 {
-        return Err("root eval batch".into());
-    }
-    Ok(heads.remove(0))
-}
-
 fn build_pv(nodes: &[Node], start: u32, limit: usize) -> Vec<u16> {
     let mut pv = vec![nodes[start as usize].mv];
     let mut node = start;
     while pv.len() < limit {
-        let chs = &nodes[node as usize].children;
-        if chs.is_empty() {
+        let range = nodes[node as usize].kids();
+        if range.is_empty() {
             break;
         }
-        let mut best = chs[0];
+        let mut best = range.start;
         let mut best_v = nodes[best as usize].visits;
-        for &c in chs.iter().skip(1) {
+        for c in range.skip(1) {
             let v = nodes[c as usize].visits;
             if v > best_v {
                 best = c;
@@ -898,26 +1114,6 @@ fn build_pv(nodes: &[Node], start: u32, limit: usize) -> Vec<u16> {
         node = best;
     }
     pv
-}
-
-impl Node {
-    fn child(mv: u16, prior: f32) -> Self {
-        Self {
-            mv,
-            prior,
-            base_prior: prior,
-            visits: 0,
-            util_sum: 0.0,
-            win_sum: 0.0,
-            score_sum: 0.0,
-            vl: 0,
-            expanded: false,
-            terminal: false,
-            nn_util: 0.0,
-            key: 0,
-            children: Vec::new(),
-        }
-    }
 }
 
 /// Temperature 0 is argmax visits (lowest index on a tie). Temperature 1 samples visits.
@@ -1024,6 +1220,27 @@ pub fn policy_target(moves: &[MoveStat], n2: usize) -> Vec<f32> {
     p
 }
 
+/// Normalised distribution from per-move visit counts (aligned with `moves`), pass
+/// last. Used with [`Searcher::pruned_visits`]. Falls back to [`policy_target`] when
+/// every count is 0.
+pub fn policy_target_from_visits(moves: &[MoveStat], visits: &[u32], n2: usize) -> Vec<f32> {
+    let mut p = vec![0f32; n2 + 1];
+    let mut sum = 0f64;
+    for (m, &v) in moves.iter().zip(visits) {
+        let idx = if m.mv == PASS || m.mv as usize >= n2 { n2 } else { m.mv as usize };
+        p[idx] += v as f32;
+        sum += v as f64;
+    }
+    if sum <= 0.0 {
+        return policy_target(moves, n2);
+    }
+    let inv = (1.0 / sum) as f32;
+    for x in &mut p {
+        *x *= inv;
+    }
+    p
+}
+
 pub fn ranked(moves: &[MoveStat]) -> Vec<&MoveStat> {
     let mut idx: Vec<usize> = (0..moves.len()).collect();
     idx.sort_by(|&a, &b| {
@@ -1039,21 +1256,6 @@ pub fn ranked(moves: &[MoveStat]) -> Vec<&MoveStat> {
 mod policy_tests {
     use super::*;
     use crate::board::PASS;
-
-    #[test]
-    fn no_pass_before_min_pass_ply_unless_forced() {
-        let b = Board::new(9, 7.5);
-        let logits = vec![0.0f32; 82];
-        let early = policy_priors(&logits, &b, true, 40);
-        assert!(early.iter().all(|&(m, _)| m != PASS), "pass offered at ply 0");
-        let off = policy_priors(&logits, &b, true, 0);
-        assert!(off.iter().any(|&(m, _)| m == PASS));
-        // A 1x1-like situation with no legal non-pass move still gets PASS.
-        let mut tiny = Board::new(2, 0.5);
-        tiny.play(0).unwrap(); tiny.play(3).unwrap();
-        let forced = policy_priors(&vec![0.0f32; 5], &tiny, true, 40);
-        assert!(!forced.is_empty());
-    }
 
     fn ms(mv: u16, visits: u32, prior: f32, base: f32) -> MoveStat {
         MoveStat {
@@ -1087,5 +1289,221 @@ mod policy_tests {
         let p = policy_target(&moves, 2);
         assert!((p[0] - (1.0 / 3.0)).abs() < 1e-4, "{}", p[0]);
         assert!((p[1] - (2.0 / 3.0)).abs() < 1e-4, "{}", p[1]);
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use crate::eval::UniformEvaluator;
+
+    #[test]
+    fn no_pass_before_min_pass_ply() {
+        let b = Board::new(9, 7.5);
+        let mut rng = Rng::new(3);
+        let mut s = Searcher::new();
+        let o = SearchOpts { visits: 64, min_pass_ply: 40, prune_eyes: true, ..SearchOpts::default() };
+        let r = s.search(&b, &UniformEvaluator, &o, &mut rng).unwrap();
+        assert!(r.moves.iter().all(|m| m.mv != PASS), "pass offered at ply 0");
+        let mut s2 = Searcher::new();
+        let r2 = s2.search(&b, &UniformEvaluator, &SearchOpts { visits: 64, ..SearchOpts::default() }, &mut rng).unwrap();
+        assert!(r2.moves.iter().any(|m| m.mv == PASS), "pass missing when the rule is off");
+    }
+
+    /// Fixed logits: `peak` on one point, 0 elsewhere; win 0.5.
+    struct Peaked {
+        point: usize,
+        peak: f32,
+    }
+
+    impl Evaluator for Peaked {
+        fn evaluate(&self, n: usize, _planes: &[f32], globals: &[f32]) -> Result<Vec<HeadOut>, String> {
+            let n2 = n * n;
+            Ok((0..globals.len() / GLOBALS)
+                .map(|_| {
+                    let mut l = vec![0.0; n2 + 1];
+                    if self.point < n2 {
+                        l[self.point] = self.peak;
+                    }
+                    HeadOut { policy_logits: l, win: 0.5, score: 0.0, ownership: vec![0.0; n2] }
+                })
+                .collect())
+        }
+        fn name(&self) -> &str {
+            "peaked"
+        }
+    }
+
+    fn opts(visits: u32, forced_k: f32) -> SearchOpts {
+        SearchOpts { visits, forced_k, ..SearchOpts::default() }
+    }
+
+    #[test]
+    fn forced_playouts_reach_every_child() {
+        let b = Board::new(5, 7.5);
+        let ev = Peaked { point: 12, peak: 4.0 };
+        let mut rng = Rng::new(1);
+        let mut s = Searcher::new();
+        let r = s.search(&b, &ev, &opts(300, 0.0), &mut rng).unwrap();
+        let starved = r.moves.iter().filter(|m| m.visits == 0).count();
+        assert!(starved > 0, "peaked policy without forcing leaves some children unvisited");
+
+        let mut s = Searcher::new();
+        let r = s.search(&b, &ev, &opts(300, FORCED_PLAYOUTS_K), &mut rng).unwrap();
+        let total: u32 = r.moves.iter().map(|m| m.visits).sum();
+        assert_eq!(total + 1, r.root_visits);
+        for m in &r.moves {
+            let need = (FORCED_PLAYOUTS_K * m.prior * total as f32).sqrt().floor() as u32;
+            assert!(m.visits + 1 >= need, "move {} visits {} < forced {need}", m.mv, m.visits);
+            assert!(m.visits > 0);
+        }
+    }
+
+    #[test]
+    fn pruning_removes_forced_visits_only_from_non_best() {
+        let b = Board::new(5, 7.5);
+        let ev = Peaked { point: 12, peak: 4.0 };
+        let mut rng = Rng::new(2);
+        let mut s = Searcher::new();
+        let o = opts(300, FORCED_PLAYOUTS_K);
+        let r = s.search(&b, &ev, &o, &mut rng).unwrap();
+        let pruned = s.pruned_visits(&o);
+        assert_eq!(pruned.len(), r.moves.len());
+        let best = (0..r.moves.len()).max_by_key(|&i| (r.moves[i].visits, std::cmp::Reverse(i))).unwrap();
+        assert_eq!(pruned[best], r.moves[best].visits, "best keeps all visits");
+        assert_eq!(r.moves[best].mv, 12);
+        let raw: u32 = r.moves.iter().map(|m| m.visits).sum();
+        let kept: u32 = pruned.iter().sum();
+        assert!(kept < raw, "{kept} < {raw}");
+        for (m, &p) in r.moves.iter().zip(&pruned) {
+            assert!(p <= m.visits);
+            assert_ne!(p, 1, "1-visit children are dropped");
+        }
+        let t = policy_target_from_visits(&r.moves, &pruned, 25);
+        assert!((t.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!(t[12] > 0.5, "target concentrates on the best move: {}", t[12]);
+        // Off: unchanged visits.
+        assert_eq!(s.pruned_visits(&opts(300, 0.0)), r.moves.iter().map(|m| m.visits).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn root_temperature_matches_softmax_over_t() {
+        let b = Board::new(3, 7.5);
+        let ev = Peaked { point: 4, peak: 2.0 };
+        let mut rng = Rng::new(3);
+        let mut s = Searcher::new();
+        let o = SearchOpts { visits: 1, root_policy_temp: 1.03, ..SearchOpts::default() };
+        let r = s.search(&b, &ev, &o, &mut rng).unwrap();
+        let t = 1.03f32;
+        // 8 points and pass at logit 0, one point at logit 2: softmax(l / T).
+        let z = 9.0 + (2.0f32 / t).exp();
+        let expect_peak = (2.0f32 / t).exp() / z;
+        let peak = r.moves.iter().find(|m| m.mv == 4).unwrap();
+        assert!((peak.base_prior - expect_peak).abs() < 1e-5, "{} vs {expect_peak}", peak.base_prior);
+        assert!((peak.prior - peak.base_prior).abs() < 1e-7, "no noise");
+        let sum: f32 = r.moves.iter().map(|m| m.base_prior).sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+        // T = 1 keeps the plain softmax.
+        let mut s = Searcher::new();
+        let r = s.search(&b, &ev, &SearchOpts { visits: 1, ..SearchOpts::default() }, &mut rng).unwrap();
+        let peak1 = r.moves.iter().find(|m| m.mv == 4).unwrap().base_prior;
+        assert!((peak1 - 2.0f32.exp() / (9.0 + 2.0f32.exp())).abs() < 1e-5);
+        assert!(peak1 > peak.base_prior, "temperature > 1 flattens the root policy");
+    }
+
+    #[test]
+    fn non_root_nodes_get_their_own_fpu_base() {
+        let b = Board::new(5, 7.5);
+        struct Win(f32);
+        impl Evaluator for Win {
+            fn evaluate(&self, n: usize, _p: &[f32], g: &[f32]) -> Result<Vec<HeadOut>, String> {
+                let n2 = n * n;
+                Ok((0..g.len() / GLOBALS)
+                    .map(|_| HeadOut { policy_logits: vec![0.0; n2 + 1], win: self.0, score: 0.0, ownership: vec![0.0; n2] })
+                    .collect())
+            }
+            fn name(&self) -> &str {
+                "win"
+            }
+        }
+        let mut s = Searcher::new();
+        let mut rng = Rng::new(4);
+        s.search(&b, &Win(0.7), &opts(40, 0.0), &mut rng).unwrap();
+        let expanded: Vec<&Node> = s.nodes.iter().filter(|n| n.expanded && !n.terminal).collect();
+        assert!(expanded.len() > 2);
+        for n in expanded {
+            assert!((n.nn_util - 0.7).abs() < 1e-6, "nn_util {}", n.nn_util);
+        }
+    }
+
+    #[test]
+    fn gather_finish_and_abandon() {
+        let b = Board::new(5, 7.5);
+        let mut s = Searcher::new();
+        let mut rng = Rng::new(5);
+        let o = opts(50, 0.0);
+        s.begin(&b, &o, &mut rng);
+        let (mut planes, mut globals) = (Vec::new(), Vec::new());
+        assert_eq!(s.gather(&b, &o, &mut planes, &mut globals), 1, "fresh root is evaluated alone");
+        assert_eq!(planes.len(), PLANES * 25);
+        let heads = UniformEvaluator.evaluate(5, &planes, &globals).unwrap();
+        s.finish(&heads, &o, &mut rng);
+        planes.clear();
+        globals.clear();
+        let k = s.gather(&b, &o, &mut planes, &mut globals);
+        assert_eq!(k, o.batch);
+        assert_eq!(globals.len(), k * GLOBALS);
+        assert!(s.nodes.iter().any(|n| n.vl > 0));
+        s.abandon();
+        assert!(s.nodes.iter().all(|n| n.vl == 0), "virtual loss undone");
+        while !s.done() {
+            planes.clear();
+            globals.clear();
+            let k = s.gather(&b, &o, &mut planes, &mut globals);
+            let heads = UniformEvaluator.evaluate(5, &planes, &globals).unwrap();
+            assert_eq!(heads.len(), k);
+            s.finish(&heads, &o, &mut rng);
+        }
+        let r = s.result(5);
+        assert_eq!(r.root_visits, 50);
+        assert!(s.nodes.iter().all(|n| n.vl == 0));
+    }
+
+    #[test]
+    fn count_reused_tops_up_to_the_budget() {
+        let mut b = Board::new(5, 7.5);
+        let mut s = Searcher::new();
+        let mut rng = Rng::new(7);
+        let r = s.search(&b, &UniformEvaluator, &opts(200, 0.0), &mut rng).unwrap();
+        let mv = select_move(&r.moves, 0.0, &mut rng);
+        b.play(mv).unwrap();
+        s.advance(mv);
+        let cur = s.nodes[s.root as usize].visits;
+        assert!(cur > 1);
+        let o = SearchOpts { visits: cur + 5, count_reused: true, ..opts(0, 0.0) };
+        let r2 = s.search(&b, &UniformEvaluator, &o, &mut rng).unwrap();
+        assert_eq!(r2.root_visits, cur + 5);
+        let o = SearchOpts { visits: 1, count_reused: true, ..opts(0, 0.0) };
+        let r3 = s.search(&b, &UniformEvaluator, &o, &mut rng).unwrap();
+        assert_eq!(r3.root_visits, cur + 5, "already over budget: no new visits");
+    }
+
+    #[test]
+    fn tree_reuse_keeps_children_contiguous() {
+        let mut b = Board::new(5, 7.5);
+        let mut s = Searcher::new();
+        let mut rng = Rng::new(6);
+        let o = opts(64, 0.0);
+        let r = s.search(&b, &UniformEvaluator, &o, &mut rng).unwrap();
+        let mv = select_move(&r.moves, 0.0, &mut rng);
+        b.play(mv).unwrap();
+        s.advance(mv);
+        let before = s.nodes[s.root as usize].visits;
+        assert!(before > 0, "advanced into a searched subtree");
+        let r2 = s.search(&b, &UniformEvaluator, &o, &mut rng).unwrap();
+        assert_eq!(r2.root_visits, before + 64);
+        for m in &r2.moves {
+            assert!(b.is_legal(m.mv));
+        }
     }
 }

@@ -101,7 +101,7 @@ Parity contract: trainer `export.py` + engine `gontrain nneval` must agree to 1e
 File = header then fixed-size records, all little-endian:
 
 ```
-magic [u8;4] = b"GTD1", version u32 = 1, N u32, C u32 (=12), G u32 (=5)
+magic [u8;4] = b"GTD1", version u32 = 2 (or 1), N u32, C u32 (=12), G u32 (=5)
 record:
   planes     u8  × ceil(C*N*N/8)   bit-packed, plane-major then point index, LSB first
   globals    f32 × G
@@ -110,7 +110,13 @@ record:
   score      f32                    final Tromp-Taylor score margin for the side to move (komi included)
   ownership  i8  × N*N              final ownership for the side to move: +1 own, −1 opponent, 0 dame/seki
   weight     f32                    policy-loss weight: 1 for full searches, 0 for fast searches (playout cap randomization)
+  -- version 2 only --
+  q_value    f32                    root search value for the side to move, value scale: 2·winrate − 1 ∈ [−1, 1]
+  q_score    f32                    root search score lead for the side to move (points)
 ```
+
+Record size v1 = `ceil(12·N²/8) + 4·5 + 4·(N²+1) + 4 + 4 + N² + 4`; v2 = v1 + 8. Readers dispatch on the header
+version. `gontrain selfplay` writes v2 by default; `--gtd-version 1` writes v1 (no q fields).
 
 One file per (self-play run, board size); written in chunks named `sp_<run>_<N>_<seq>.gtd`.
 
@@ -120,6 +126,17 @@ One file per (self-play run, board size); written in chunks named `sp_<run>_<N>_
 - Utility = winrate + `score_utility` · tanh(score_lead / 20) (small, like KataGo; helps late-game play).
 - Self-play: Dirichlet noise at root (α = 0.03·361/N², ε = 0.25), playout cap randomization (25% of moves full search,
   e.g. 400 visits on 9x9; others 80 with no noise, weight 0), temperature 1 for the first N²/8 moves then → 0.
+- Self-play full searches (KataGo; flags default on for `selfplay`, always off for play/GTP/HTTP/match):
+  root policy softmax temperature 1.03 (`--policy-temp`), root **forced playouts** — a root child with prior P gets at least
+  `sqrt(k·P·total_child_visits)` visits, k = 2 (`--forced-playouts on|off|K`) — and **policy target pruning**
+  (`--prune-policy`): before writing the policy, every non-best child loses up to its forced playouts, but never so many
+  that its PUCT value would exceed the most-visited child's; children left with ≤ 1 visit are dropped. With pruning on, the
+  target is the pruned visit share (and the move is sampled from it); with pruning off it is the visit share with noise
+  reweighted out (`visits · base_prior / prior`).
+- Self-play fast searches count the reused subtree's visits toward their budget (KataGo's visit limit; `--fast-reuse off`
+  adds `fast-visits` fresh visits instead). Full searches always add `full-visits` fresh visits.
+- Self-play runs at most `--threads` (≤ 8) worker threads; each multiplexes `parallel-games / threads` games and sends
+  one batch of leaves from all of them per evaluator call (one socket round trip per round for `server:`).
 - Batched leaf evaluation; evaluator is either `cpu:<net.gtnn>` (built-in Rust inference) or `server:<unix socket>` (GPU server).
 
 ## GPU eval server protocol (`trainer/evalserver.py`, Unix socket)
@@ -143,6 +160,11 @@ The server batches across connections, runs fp16 on CUDA, and caps its GPU memor
 - `gontrain bench`: fixed search on a fixed position with a fixed net → node count = search signature for the commit.
 - Gating: new net vs current best, 9x9, fixed visits (e.g. 400), ≥ 400 games, colours alternated, promote if score ≥ 55%
   and the SPRT-style bound excludes ≤ 0 Elo. Elo of each promoted net is logged in `elo.tsv` (cumulative, anchored at net0 = 0).
+- `gontrain match --a SPEC --b SPEC`, SPEC = `uniform | cpu:NET | server:SOCK | gtp:CMD`. GPU gating = one eval server
+  per net, `--a server:cand.sock --b server:best.sock`; `--parallel-games P` (default 32 when a side is `server:` and
+  neither is `gtp:`, else 1) plays P games at once.
+- `gontrain mock-evalserver --socket SOCK` answers the eval-server protocol instantly with hash-based heads
+  (tests and engine-side profiling without a GPU).
 - `gontrain match` ends with one machine-readable line that `scripts/loop.sh` parses:
   `RESULT games=G a_wins=W b_wins=L draws=D score=S elo=E ci95=C` (S in %, E/C Elo of A vs B).
 - External anchors: GNU Go 3.8 level 10, KataGo small net at fixed visits; reported as Elo with error bars, never from < 200 games.
