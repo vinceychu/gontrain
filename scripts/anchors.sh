@@ -20,10 +20,11 @@ cd "$ROOT"
 
 NET="${1:?usage: anchors.sh NET [GEN]}"
 GEN="${2:-}"
-# One anchor run at a time: a newer promotion supersedes an older, still-running one.
+# One anchor run at a time. A run takes longer than a generation, so a promotion that finds
+# one running is skipped (cancelling meant no run ever finished); the next free promotion runs.
 LOCK=runs/anchors.lock
 if [ -f "$LOCK" ] && kill -0 "$(cat "$LOCK")" 2>/dev/null; then
-  old=$(cat "$LOCK"); pkill -TERM -P "$old" 2>/dev/null; kill "$old" 2>/dev/null; sleep 1
+  echo "anchors: run $(cat "$LOCK") still going; skipping gen ${GEN:-?}"; exit 0
 fi
 echo $$ > "$LOCK"
 if [ -z "$GEN" ]; then
