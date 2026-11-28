@@ -1,0 +1,16 @@
+[package]
+name = "gontrain"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Zero-dependency Go engine: rules, GTNN inference, MCTS, GTP, HTTP, WASM"
+
+[lib]
+name = "gontrain"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "gontrain"
+path = "src/main.rs"
