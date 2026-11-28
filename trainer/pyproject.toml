@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gontrain-trainer"
+version = "0.1.0"
+description = "Gontrain policy/value/score/ownership net trainer (PyTorch)"
+requires-python = ">=3.11"
+dependencies = [
+    "torch",
+    "numpy",
+]
+
+[tool.setuptools.packages.find]
+include = ["gontrain_trainer*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
