@@ -7,7 +7,6 @@ dist/
 .venv/
 *.gtd
 *.sgf
-/web/*.wasm
 /out/
 /selfplay_out/
 /matches/

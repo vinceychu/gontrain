@@ -418,8 +418,12 @@ fn post_analyze(state: &State, body: &str) -> Result<Json, (u16, Json)> {
     let mut searcher = Searcher::new();
     let opts = opts(visits, threads);
     let eval = store.eval.clone();
+    // Stateless analysis (review mode) must not block other requests: take what we need
+    // from the store and release the lock before searching.
+    let mut rng = Rng::new(store.rng.next_u64());
+    drop(store);
     let result = searcher
-        .search(game.board(), eval.as_ref(), &opts, &mut store.rng)
+        .search(game.board(), eval.as_ref(), &opts, &mut rng)
         .map_err(|e| (500, err_json(&e)))?;
     Ok(analyze_json(size, &result))
 }

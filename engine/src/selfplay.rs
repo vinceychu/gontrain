@@ -83,7 +83,7 @@ pub fn config_from_args(argv: &[String]) -> Result<Config, String> {
         komi: a.f32("komi", 7.5)?,
         evaluator: a.opt("evaluator").unwrap_or("uniform").to_string(),
         threads: cli::clamp_threads(a.usize("threads", 1)?),
-        parallel_games: cli::clamp_threads(a.usize("parallel-games", 1)?),
+        parallel_games: a.usize("parallel-games", 1)?.clamp(1, 512),
         full_visits: a.u32("full-visits", 400)?,
         fast_visits: a.u32("fast-visits", 80)?,
         out_dir: PathBuf::from(a.opt("out").unwrap_or("out")),
@@ -105,13 +105,18 @@ pub fn run(cfg: &Config) -> Result<Report, String> {
         return Err("size must be 2..=19".into());
     }
     let threads = cli::clamp_threads(cfg.threads);
-    let parallel = cli::clamp_threads(cfg.parallel_games).min(cfg.games.max(1));
+    // Game workers mostly wait on the evaluator. With the GPU server many concurrent games
+    // are needed to fill a batch, so allow up to 512; with a CPU/uniform evaluator the game
+    // threads do the inference themselves, so keep them at the CPU thread cap.
+    let gpu = cfg.evaluator.starts_with("server:");
+    let cap = if gpu { 512 } else { threads.max(cli::clamp_threads(cfg.parallel_games)) };
+    let parallel = cfg.parallel_games.clamp(1, cap).min(cfg.games.max(1));
     let search_threads = if parallel > 1 { 1 } else { threads };
     // One forward at a time per caller. Game workers (or search workers) are
     // the parallelism; nesting more threads here would blow the cap of 8.
     let inner = eval::open_evaluator(&cfg.evaluator, 1)?;
     let eval: Arc<dyn Evaluator> = if parallel > 1 {
-        Arc::new(Batcher::new(inner, parallel, 32))
+        Arc::new(Batcher::new(inner, parallel, if gpu { parallel.min(512) } else { 32 }))
     } else {
         inner
     };

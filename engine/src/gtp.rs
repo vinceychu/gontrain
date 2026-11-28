@@ -543,7 +543,7 @@ fn info_block(
     let mut s = info_lines_only(result, board.n(), kata, max_moves);
     if ownership {
         if !s.is_empty() {
-            s.push('\n');
+            s.push(' ');
         }
         s.push_str("ownership ");
         s.push_str(&fmt_ownership(&result.ownership));
@@ -564,7 +564,8 @@ fn info_lines_only(result: &SearchResult, n: usize, kata: bool, max_moves: usize
         }
         lines.push(info_line(n, m, order, kata));
     }
-    lines.join("\n")
+    // KataGo/Leela Zero print one update per line: all `info` blocks (and `ownership`) on it.
+    lines.join(" ")
 }
 
 fn info_line(n: usize, m: &MoveStat, order: usize, kata: bool) -> String {

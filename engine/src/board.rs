@@ -550,7 +550,9 @@ impl Board {
         self.gsize[p] = size;
 
         self.recount(p);
-        let mut affected = [NONE; 16];
+        // Every group touching a captured stone needs a recount. A big dead group on 19x19 can
+        // touch more than 16 groups, so this must not be a small fixed array (review finding).
+        let mut affected = [NONE; MAXP];
         let mut na = 0;
         for i in 0..nc {
             let mut nbu = [0usize; 4];
@@ -622,7 +624,8 @@ impl Board {
                 continue;
             }
             let col = self.stones[p];
-            let mut stack = [0usize; MAXP];
+            // A point can be pushed once per neighbour before it is marked seen: 4*MAXP bound.
+            let mut stack = vec![0usize; 4 * MAXP + 1];
             stack[0] = p;
             let mut sp = 1;
             let mut stones = [0usize; MAXP];
@@ -1188,7 +1191,7 @@ mod tests {
     #[test]
     fn random_playouts_stay_consistent() {
         let mut rng = crate::rng::Rng::new(42);
-        for &n in &[5usize, 9, 13] {
+        for &n in &[5usize, 9, 13, 19] {
             for _game in 0..20 {
                 let mut b = Board::new(n, 7.5);
                 let mut steps = 0;

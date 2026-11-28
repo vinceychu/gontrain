@@ -230,7 +230,7 @@ fn top_json(n: usize, result: &SearchResult) -> Json {
 }
 
 fn slot_mut(g: &mut Games, id: u32) -> Option<&mut Slot> {
-    g.slots.get_mut(id as usize - 1)?.as_mut()
+    g.slots.get_mut((id as usize).checked_sub(1)?)?.as_mut()
 }
 
 fn decode_point(n: usize, point: u32) -> u16 {
