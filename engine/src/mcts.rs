@@ -30,6 +30,10 @@ pub struct SearchOpts {
     pub noise: bool,
     pub noise_eps: f32,
     pub prune_eyes: bool,
+    /// Passing is not searched before this many moves have been played, unless no other
+    /// move is available (0 = off). Self-play and gating use N*N/2: without it an immature
+    /// net learns to pass early and the games collapse into "both pass, komi decides".
+    pub min_pass_ply: u16,
     pub threads: usize,
     pub batch: usize,
 }
@@ -44,6 +48,7 @@ impl Default for SearchOpts {
             noise: false,
             noise_eps: NOISE_EPS,
             prune_eyes: false,
+            min_pass_ply: 0,
             threads: 1,
             batch: 8,
         }
@@ -790,7 +795,7 @@ fn expand_from_head(nodes: &mut Vec<Node>, idx: u32, board: &Board, head: &HeadO
         mark_terminal(nodes, idx, board, opts.score_utility);
         return;
     }
-    let priors = policy_priors(&head.policy_logits, board, opts.prune_eyes);
+    let priors = policy_priors(&head.policy_logits, board, opts.prune_eyes, opts.min_pass_ply);
     let mut children = Vec::with_capacity(priors.len());
     for (mv, prior) in priors {
         children.push(nodes.len() as u32);
@@ -803,7 +808,7 @@ fn expand_from_head(nodes: &mut Vec<Node>, idx: u32, board: &Board, head: &HeadO
     node.key = board.position_key();
 }
 
-fn policy_priors(logits: &[f32], board: &Board, prune_eyes: bool) -> Vec<(u16, f32)> {
+fn policy_priors(logits: &[f32], board: &Board, prune_eyes: bool, min_pass_ply: u16) -> Vec<(u16, f32)> {
     let n2 = board.n2();
     let stm = board.to_move();
     let mut moves = Vec::new();
@@ -818,8 +823,10 @@ fn policy_priors(logits: &[f32], board: &Board, prune_eyes: bool) -> Vec<(u16, f
         moves.push(p as u16);
         scores.push(*logits.get(p).unwrap_or(&0.0));
     }
-    moves.push(PASS);
-    scores.push(*logits.get(n2).unwrap_or(&0.0));
+    if moves.is_empty() || board.moves_played() >= min_pass_ply {
+        moves.push(PASS);
+        scores.push(*logits.get(n2).unwrap_or(&0.0));
+    }
     let max = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let mut exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
     let sum: f32 = exps.iter().sum();
@@ -1032,6 +1039,21 @@ pub fn ranked(moves: &[MoveStat]) -> Vec<&MoveStat> {
 mod policy_tests {
     use super::*;
     use crate::board::PASS;
+
+    #[test]
+    fn no_pass_before_min_pass_ply_unless_forced() {
+        let b = Board::new(9, 7.5);
+        let logits = vec![0.0f32; 82];
+        let early = policy_priors(&logits, &b, true, 40);
+        assert!(early.iter().all(|&(m, _)| m != PASS), "pass offered at ply 0");
+        let off = policy_priors(&logits, &b, true, 0);
+        assert!(off.iter().any(|&(m, _)| m == PASS));
+        // A 1x1-like situation with no legal non-pass move still gets PASS.
+        let mut tiny = Board::new(2, 0.5);
+        tiny.play(0).unwrap(); tiny.play(3).unwrap();
+        let forced = policy_priors(&vec![0.0f32; 5], &tiny, true, 40);
+        assert!(!forced.is_empty());
+    }
 
     fn ms(mv: u16, visits: u32, prior: f32, base: f32) -> MoveStat {
         MoveStat {

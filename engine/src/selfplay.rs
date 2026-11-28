@@ -231,6 +231,7 @@ fn play_game(
             visits: if full { full_visits } else { fast_visits },
             noise: full,
             prune_eyes: true,
+            min_pass_ply: (board.n2() / 2) as u16,
             threads: search_threads,
             batch: 8,
             ..SearchOpts::default()

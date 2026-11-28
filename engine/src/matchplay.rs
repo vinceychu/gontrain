@@ -135,7 +135,9 @@ impl Seat {
                     visits: visits.max(1),
                     threads: cli::clamp_threads(threads),
                     noise: false,
-                    prune_eyes: false,
+                    // Same guard rails as self-play: no own-eye filling, no pass in the first half.
+                    prune_eyes: true,
+                    min_pass_ply: (board.n2() / 2) as u16,
                     batch: 8,
                     ..SearchOpts::default()
                 };
