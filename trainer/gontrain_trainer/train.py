@@ -171,7 +171,8 @@ def main() -> None:
         allowed = _policy_mask(planes)
         logits = logits.masked_fill(~allowed, float("-inf"))
         logp = F.log_softmax(logits, dim=1)
-        pol_loss_per = -(pol_t * logp).sum(1)
+        # 0 * -inf = nan on masked points: only sum where the target has mass
+        pol_loss_per = -torch.where(pol_t > 0, pol_t * logp, torch.zeros_like(logp)).sum(1)
         wsum = w_t.sum().clamp_min(1e-6)
         pol_loss = (pol_loss_per * w_t).sum() / wsum
         with torch.no_grad():
