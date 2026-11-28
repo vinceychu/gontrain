@@ -1,0 +1,7 @@
+target/
+*.gtd
+/runs/
+/data/
+__pycache__/
+.venv/
+DELEGATE_REPORT.md
