@@ -14,3 +14,5 @@ dist/
 DELEGATE_REPORT.md
 /elo.png
 *.pyc
+/runs-loop.log
+/nets/
