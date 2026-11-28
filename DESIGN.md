@@ -143,6 +143,8 @@ The server batches across connections, runs fp16 on CUDA, and caps its GPU memor
 - `gontrain bench`: fixed search on a fixed position with a fixed net → node count = search signature for the commit.
 - Gating: new net vs current best, 9x9, fixed visits (e.g. 400), ≥ 400 games, colours alternated, promote if score ≥ 55%
   and the SPRT-style bound excludes ≤ 0 Elo. Elo of each promoted net is logged in `elo.tsv` (cumulative, anchored at net0 = 0).
+- `gontrain match` ends with one machine-readable line that `scripts/loop.sh` parses:
+  `RESULT games=G a_wins=W b_wins=L draws=D score=S elo=E ci95=C` (S in %, E/C Elo of A vs B).
 - External anchors: GNU Go 3.8 level 10, KataGo small net at fixed visits; reported as Elo with error bars, never from < 200 games.
 
 ## Being a good neighbour on the 5090

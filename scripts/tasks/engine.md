@@ -26,7 +26,8 @@ Build for x86_64 (Zen 5, AVX-512/AVX2 with runtime detection + scalar fallback),
   leaf evals across games, writes GTD1 chunks (DESIGN.md), and prints games/s, positions/s, avg game length, B/W win rate.
   With `--evaluator uniform` it must still work (gen0 data).
 - `matchplay.rs` — `gontrain match --a cpu:A.gtnn --b cpu:B.gtnn --size 9 --games 400 --visits 400 --threads T` (colours alternate,
-  small opening randomisation: first 2 moves sampled from policy at temperature 1, seeded), prints W/L, score %, Elo ± 95% CI,
+  small opening randomisation: first 2 moves sampled from policy at temperature 1, seeded), prints W/L, score %, Elo ± 95% CI
+  and a final line `RESULT games=G a_wins=W b_wins=L draws=D score=S elo=E ci95=C` (DESIGN.md),
   and writes SGFs. Also `--b gtp:"<command line>"` to play an external GTP engine (GNU Go, KataGo) with the same output.
 - `gtp.rs` — `gontrain gtp --net X.gtnn [--visits V | --time S] [--threads T]`: protocol_version, name, version, known_command,
   list_commands, boardsize, clear_board, komi, play, genmove, undo, showboard, final_score, set_free_handicap/fixed_handicap,
