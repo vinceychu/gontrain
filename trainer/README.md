@@ -1,0 +1,85 @@
+# Gontrain trainer
+
+PyTorch trainer for the Gontrain net (see `../DESIGN.md`). Python ≥ 3.11,
+deps: torch + numpy only. Tests: pytest.
+
+## Setup
+
+```sh
+cd trainer
+python3 -m venv --system-site-packages .venv   # reuses system torch
+.venv/bin/pip install torch numpy             # only if system torch missing
+.venv/bin/python -m pytest tests/
+```
+
+## Modules (`python -m gontrain_trainer.<mod>`)
+
+- `model` — `GoNet(C=12, G=5, F, B, P=32, V=32, H=64)`, exactly DESIGN.md's
+  architecture. BatchNorm after every conv in training (`use_bn=True`);
+  `masked_gpool` pools only over on-board points (plane 0): masked mean + max.
+- `export` — folds BN into conv weight/bias, writes GTNN v1 with the exact
+  tensor names/shapes; `load_gtnn()` reads it back into an inference-only
+  model (no BN). CLI:
+  `--random --F 64 --B 6 --out x.gtnn` (net0 alternative),
+  `--ckpt prev.pt --out x.gtnn`, `--dump-ref out.json` (inputs+outputs for 4
+  random positions, for the engine parity test).
+- `data` — GTD1 reader (`GTD1File`, numpy memmap + structured dtype, bit
+  unpack), `GTD1Writer` for tests/synthetic data, and `GTD1Dataset`: a
+  shuffling window over the most recent `window` positions across all
+  matching `*.gtd` files (KataGo-style sliding window over the file-name
+  ordering), with random 8-fold dihedral augmentation applied consistently to
+  planes, policy (PASS kept) and ownership.
+- `train` —
+  `python -m gontrain_trainer.train --data DIR --window 2000000 --size 9
+   --F 64 --B 6 --batch 256 --steps S --lr 2e-3 --init prev.pt
+   --out runs/ID --export nets/ID.gtnn`
+  AdamW + bf16 autocast. Losses: policy soft-CE weighted by record weight
+  (off-board/plane-6-illegal masked, PASS always allowed), value CE,
+  score smooth-L1 on score/20, ownership `1.5/(N*N)` × sum of squared errors
+  (= 1.5/N² per point), L2 via AdamW weight decay (`--wd`, default 1e-4).
+  Logs stdout + `runs/ID/log.tsv` (step, losses, policy top-1 acc, value acc,
+  pos/s). Checkpoints `runs/ID/ckpt_last.pt` (model+config+optimizer+step).
+  Caps GPU memory via `--gpu-mem-gb` (default 6) and runs `nice(15)`.
+- `evalserver` —
+  `python -m gontrain_trainer.evalserver --net nets/X.gtnn
+   --socket /tmp/gontrain.sock --max-batch 512 --gpu-mem-gb 4`
+  Unix-socket server, protocol exactly per DESIGN.md, concurrent clients,
+  dynamic batching (≤ max-batch positions or 2 ms), groups by N, fp16 on CUDA
+  (fp32 on CPU), hot reload on SIGHUP or net-file mtime change, prints
+  evals/s every 10 s.
+
+## The loop (`../scripts/loop.sh`)
+
+Resumable self-play → train → gate → promote loop; state in `runs/loop_state.json`.
+
+```sh
+GONTRAIN_BIN=engine/target/release/gontrain bash scripts/loop.sh
+# gen0 without a net: EVAL_GEN0=uniform bash scripts/loop.sh
+```
+
+Each generation:
+
+1. evalserver on `nets/best.gtnn` (gen0: random-init net, or
+   `EVAL_GEN0=uniform` → `--evaluator uniform` and no server).
+2. `nice -n 15 $ENGINE selfplay --evaluator server:$SOCKET --threads 8
+   --parallel-games 128` in chunks until `TARGET_POSITIONS` (default 200k)
+   new GTD1 records exist under `data/`.
+3. train from the newest `runs/gen*/ckpt_last.pt` on the sliding window →
+   candidate `nets/cand_<k>.gtnn` (+ `runs/gen<k>/`).
+4. gate: `$ENGINE match --a cpu:cand_<k> --b cpu:best --games 400
+   --visits 200`; W/D/L parsed from the match log → score % and Elo ± 95% CI
+   via `scripts/elo.py`. Promote at ≥ `PROMOTE`% (default 55) →
+   `nets/net<k>.gtnn` + `nets/best.gtnn` (evalserver hot-reloads on mtime),
+   append `elo.tsv` (gen, net, games, score, elo_vs_prev, cumulative_elo,
+   elo_ci95, date, promoted; cumulative anchored at net0 = 0).
+5. repeat. `scripts/plot_elo.py` → `elo.png` when matplotlib is installed.
+
+Tunables are env vars (see the header of `scripts/loop.sh`). The match-output
+parser is a best-effort regex over the `W-D-L`/`score %` formats described in
+`scripts/tasks/engine.md`; tighten it once the engine's exact output lands.
+
+## Being a good neighbour on the 5090
+
+All jobs run `nice -n 15`; the trainer caps its CUDA memory
+(`torch.cuda.set_per_process_memory_fraction`, `--gpu-mem-gb`, default 6 GiB)
+and the eval server defaults to 4 GiB, leaving headroom for other tenants.

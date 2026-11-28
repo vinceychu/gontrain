@@ -5,3 +5,5 @@ target/
 __pycache__/
 .venv/
 DELEGATE_REPORT.md
+/elo.png
+*.pyc
