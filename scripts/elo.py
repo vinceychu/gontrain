@@ -29,7 +29,7 @@ def elo_from_wdl(w: float, d: float, l: float):
 
 def main() -> None:
     if len(sys.argv) == 2 and sys.argv[1] == "--selftest":
-        # 240-80-80 -> s=0.7 -> elo ~ 273, ci ~ +-45ish
+        # 240-80-80 (W-D-L) -> about 147 +- 37 Eloish
         e, c, s = elo_from_wdl(240, 80, 80)
         print(f"score={s:.3f} elo={e:.1f} ci95=+/-{c:.1f}")
         assert abs(s - 0.7) < 1e-9 and e > 0 and c > 0

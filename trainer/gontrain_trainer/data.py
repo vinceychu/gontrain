@@ -163,7 +163,8 @@ class GTD1Dataset(Dataset):
         self.C, self.G = C, G
 
         files = []
-        for p in sorted(Path(data_dir).glob("*.gtd")):
+        # oldest first by mtime (name as tiebreak): the window is the most recent records
+        for p in sorted(Path(data_dir).glob("*.gtd"), key=lambda q: (q.stat().st_mtime, q.name)):
             try:
                 hdr = GTD1File(p)
             except Exception:
@@ -201,7 +202,7 @@ class GTD1Dataset(Dataset):
         weight = float(rec["weight"])
 
         if self.augment:
-            rng = np.random.default_rng((self.seed, idx))
+            rng = np.random.default_rng()  # fresh transform every time a row is drawn
             k, fl = self._ops[int(rng.integers(8))]
             planes = np.stack([apply_d4(p, k, fl) for p in planes])
             pol2d = apply_d4(policy[: N * N].reshape(N, N), k, fl).reshape(-1)

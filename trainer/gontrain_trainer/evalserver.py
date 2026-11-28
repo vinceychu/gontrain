@@ -196,18 +196,20 @@ def batcher(queue, holder: ModelHolder, max_batch: int, stats) -> None:
             stats["evals"] += total
         except Exception as e:
             print(f"[evalserver] batch error: {e}", flush=True)
-        holder.maybe_reload()
+        try:
+            holder.maybe_reload()
+        except Exception as e:  # partial/corrupt file: keep serving the old net
+            print(f"[evalserver] reload failed, keeping current net: {e}", flush=True)
 
 
 def stats_printer(stats, stop: threading.Event) -> None:
-    last = stats["evals"]
-    t0 = time.time()
+    start = time.time()
+    last, t0 = stats["evals"], start
     while not stop.wait(10.0):
-        now = stats["evals"]
-        dt = time.time() - t0
-        print(f"[evalserver] {now/dt:9.1f} evals/s total ({(now-last)/10:.0f} last 10s)",
+        now, t = stats["evals"], time.time()
+        print(f"[evalserver] {now/(t-start):9.1f} evals/s avg, {(now-last)/(t-t0):.0f} last interval",
               flush=True)
-        last, t0 = now, time.time()
+        last, t0 = now, t
 
 
 def _nice():
@@ -251,7 +253,10 @@ def serve(net: str, socket_path: str, max_batch: int = 512,
         while True:
             if reload_event.wait(1.0):
                 reload_event.clear()
-                holder.reload()
+                try:
+                    holder.reload()
+                except Exception as e:
+                    print(f"[evalserver] reload failed, keeping current net: {e}", flush=True)
 
     threading.Thread(target=reload_poller, daemon=True).start()
     threading.Thread(target=stats_printer, args=(stats, threading.Event()), daemon=True).start()

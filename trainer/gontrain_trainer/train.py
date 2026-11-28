@@ -121,6 +121,15 @@ def main() -> None:
         print(f"initialized from {args.init}")
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd)
+    if args.init and isinstance(ckpt, dict) and "optimizer" in ckpt:
+        try:
+            opt.load_state_dict(ckpt["optimizer"])
+            for g in opt.param_groups:  # keep this run's schedule settings
+                g["lr"], g["weight_decay"] = args.lr, args.wd
+                g.setdefault("initial_lr", args.lr)
+            print("restored optimizer state")
+        except Exception as e:  # shape change (new F/B): fresh moments
+            print(f"optimizer state not restored: {e}")
 
     N = args.size
     nn_ = N * N
