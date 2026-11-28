@@ -368,6 +368,11 @@ pub fn print_report(cfg: &Config, r: &Report) {
     for p in &r.sgfs {
         println!("sgf {}", p.display());
     }
+    // Machine-readable summary (DESIGN.md "Testing protocol"); scripts/loop.sh parses this line.
+    println!(
+        "RESULT games={} a_wins={} b_wins={} draws={} score={pct:.2} elo={:.1} ci95={pm:.1}",
+        r.games, r.a_wins, r.b_wins, r.draws, r.elo
+    );
 }
 
 /// Elo of a player who scored `points` (wins + half draws) over `games`, and

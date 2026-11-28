@@ -711,6 +711,7 @@ fn undo_vl(nodes: &mut [Node], path: &[u32], root: u32) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn add_own_at(g: &mut MtShared, own: &[f32], path: &[u32]) {
     add_own(&mut g.own_sum, &mut g.own_n, own, path);
 }
