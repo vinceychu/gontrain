@@ -159,7 +159,13 @@ pub struct ServerEvaluator {
 #[cfg(not(target_arch = "wasm32"))]
 impl ServerEvaluator {
     pub fn connect(path: &str) -> Result<Self, String> {
-        let pool = std::env::var("GONTRAIN_SERVER_CONNS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).clamp(1, 64);
+        let pool = std::env::var("GONTRAIN_SERVER_CONNS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize);
+        Self::connect_pool(path, pool)
+    }
+
+    /// `pool` connections (clamped to 1..=64), so that many batches can be in flight.
+    pub fn connect_pool(path: &str, pool: usize) -> Result<Self, String> {
+        let pool = pool.clamp(1, 64);
         let mut streams = Vec::with_capacity(pool);
         for _ in 0..pool {
             let stream = std::os::unix::net::UnixStream::connect(path)
@@ -253,16 +259,31 @@ fn read_f32s(r: &mut impl std::io::Read, n: usize) -> Result<Vec<f32>, String> {
 /// listener fails. `bias` shifts every win probability (lets two mock servers differ).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn serve_mock(listener: std::os::unix::net::UnixListener, bias: f32) {
+    serve_mock_counted(listener, bias, None)
+}
+
+/// [`serve_mock`] that adds every served position to `served`, if given.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn serve_mock_counted(
+    listener: std::os::unix::net::UnixListener,
+    bias: f32,
+    served: Option<Arc<std::sync::atomic::AtomicU64>>,
+) {
     for conn in listener.incoming() {
         let Ok(sock) = conn else { break };
+        let served = served.clone();
         std::thread::spawn(move || {
-            let _ = mock_conn(sock, bias);
+            let _ = mock_conn(sock, bias, served.as_deref());
         });
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn mock_conn(mut sock: std::os::unix::net::UnixStream, bias: f32) -> std::io::Result<()> {
+fn mock_conn(
+    mut sock: std::os::unix::net::UnixStream,
+    bias: f32,
+    served: Option<&std::sync::atomic::AtomicU64>,
+) -> std::io::Result<()> {
     use std::io::{Read, Write};
     let mut body = Vec::new();
     let mut reply = Vec::new();
@@ -280,6 +301,9 @@ fn mock_conn(mut sock: std::os::unix::net::UnixStream, bias: f32) -> std::io::Re
         let per = (PLANES * n2 + GLOBALS) * 4;
         body.resize(npos * per, 0);
         sock.read_exact(&mut body)?;
+        if let Some(c) = served {
+            c.fetch_add(npos as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         reply.clear();
         for i in 0..npos {
             let rec = &body[i * per..(i + 1) * per];

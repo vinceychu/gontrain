@@ -7,7 +7,10 @@
 //! policy is the root visit distribution minus the forced visits PUCT would not have
 //! chosen, with 1-visit children dropped ([`crate::mcts::Searcher::pruned_visits`]).
 //! With pruning off the recorded policy is [`crate::mcts::policy_target`] (noise
-//! reweighted back out). Eyes of the side to move are pruned. Temperature is 1 for
+//! reweighted back out). Fast searches count the visits already in the reused
+//! subtree toward their budget (KataGo's visit limit; `--fast-reuse off` restores
+//! "add `fast-visits` more"); full searches always add `full-visits` fresh visits.
+//! Eyes of the side to move are pruned. Temperature is 1 for
 //! the first N²/8 moves and 0 after that.
 //!
 //! With `--parallel-games` > 1, at most `--threads` worker threads each drive several
@@ -48,6 +51,8 @@ pub struct Config {
     pub prune_policy: bool,
     /// Root policy softmax temperature on full searches.
     pub policy_temp: f32,
+    /// Fast searches count the reused subtree's visits toward their budget.
+    pub fast_reuse: bool,
     /// GTD1 version to write (1 or 2).
     pub gtd_version: u32,
     /// Print a time breakdown.
@@ -73,6 +78,7 @@ impl Config {
             forced_k: mcts::FORCED_PLAYOUTS_K,
             prune_policy: true,
             policy_temp: mcts::ROOT_POLICY_TEMP,
+            fast_reuse: true,
             gtd_version: gtd::VERSION,
             profile: false,
         }
@@ -167,6 +173,7 @@ pub fn config_from_args(argv: &[String]) -> Result<Config, String> {
         forced_k: parse_forced(a.opt("forced-playouts"))?,
         prune_policy: a.bool("prune-policy", true)?,
         policy_temp,
+        fast_reuse: a.bool("fast-reuse", true)?,
         gtd_version,
         profile: a.bool("profile", false)?,
     })
@@ -221,6 +228,7 @@ impl GameState {
             batch: 8,
             forced_k: if full { cfg.forced_k } else { 0.0 },
             root_policy_temp: if full { cfg.policy_temp } else { 1.0 },
+            count_reused: !full && cfg.fast_reuse,
             ..SearchOpts::default()
         };
     }
@@ -664,6 +672,78 @@ mod tests {
         let report = tiny(&dir, 1);
         assert_chunk(&report);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_records_carry_search_value_and_v1_flag_still_works() {
+        let dir = std::env::temp_dir().join(format!("gontrain-sp-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = |version: u32, run: &str| Config {
+            parallel_games: 3,
+            threads: 2,
+            full_visits: 12,
+            fast_visits: 4,
+            out_dir: dir.clone(),
+            run: run.into(),
+            seed: 21,
+            chunk: 10_000,
+            gtd_version: version,
+            ..Config::new(5, 5, "uniform")
+        };
+        let r2 = run(&cfg(2, "v2")).unwrap();
+        assert_eq!(r2.games, 5, "more games than slots: slots are refilled");
+        assert!(r2.evals > 0);
+        let mut nonzero = 0;
+        for f in &r2.files {
+            let l = gtd::load(f).unwrap();
+            assert_eq!(l.version, 2);
+            for rec in &l.records {
+                assert!(rec.q_value.is_finite() && rec.q_value.abs() <= 1.0);
+                assert!(rec.q_score.is_finite());
+                assert!((rec.policy.iter().sum::<f32>() - 1.0).abs() < 1e-3);
+                if rec.q_value != 0.0 || rec.q_score != 0.0 {
+                    nonzero += 1;
+                }
+            }
+        }
+        assert!(nonzero > 0, "terminal lines move the search value off 0");
+        let r1 = run(&cfg(1, "v1")).unwrap();
+        let mut pos = 0;
+        for f in &r1.files {
+            let l = gtd::load(f).unwrap();
+            assert_eq!(l.version, 1);
+            pos += l.records.len();
+            let sz = std::fs::metadata(f).unwrap().len() as usize;
+            assert_eq!(sz, 20 + l.records.len() * gtd::record_len(5));
+        }
+        assert_eq!(pos, r1.positions);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn d_default_fast_reuse() -> bool {
+        config_from_args(&[]).unwrap().fast_reuse && !config_from_args(&["--fast-reuse".into(), "off".into()]).unwrap().fast_reuse
+    }
+
+    #[test]
+    fn cli_flags_parse() {
+        let argv: Vec<String> = ["--forced-playouts", "off", "--prune-policy", "off", "--policy-temp", "1.0", "--gtd-version", "1", "--profile"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let c = config_from_args(&argv).unwrap();
+        assert_eq!(c.forced_k, 0.0);
+        assert!(!c.prune_policy);
+        assert_eq!(c.policy_temp, 1.0);
+        assert_eq!(c.gtd_version, 1);
+        assert!(c.profile);
+        assert!(d_default_fast_reuse());
+        let d = config_from_args(&[]).unwrap();
+        assert_eq!(d.forced_k, mcts::FORCED_PLAYOUTS_K);
+        assert!(d.prune_policy);
+        assert!((d.policy_temp - 1.03).abs() < 1e-6);
+        assert_eq!(d.gtd_version, 2);
+        assert!(config_from_args(&["--gtd-version".into(), "3".into()]).is_err());
+        assert!(config_from_args(&["--forced-playouts".into(), "x".into()]).is_err());
     }
 
     #[test]

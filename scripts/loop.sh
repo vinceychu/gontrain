@@ -106,6 +106,7 @@ for p in d.glob("*.gtd"):
             nn=n*n
             planes=(c*nn+7)//8
             rs=planes+4*g+4*(nn+1)+4+4+nn+4
+            if ver>=2: rs+=8  # GTD1 v2: q_value, q_score
             sz=p.stat().st_size
             tot+=max(0,(sz-20)//rs)
     except Exception:

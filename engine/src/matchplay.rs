@@ -1,15 +1,22 @@
 //! Match two engines. Colours alternate. The first two plies are sampled from
 //! the visit distribution at temperature 1; later plies are the visit argmax.
 //!
-//! `--a` and `--b` are `uniform`, `cpu:net.gtnn`, or `gtp:<command line>`.
+//! `--a` and `--b` are `uniform`, `cpu:net.gtnn`, `server:<socket>` (a GPU eval
+//! server, one per net), or `gtp:<command line>`.
 //! The summary line is `W-D-L` from A's point of view, then A's score and Elo
 //! against B with a 95% normal interval.
+//!
+//! `--parallel-games P` plays P games at once (one thread each; GTP engines are
+//! spawned per thread). It defaults to 32 when a side is `server:` and neither is
+//! `gtp:`, else 1. With P = 1 the games are played in order on one shared RNG
+//! exactly as before; with P > 1 each game has its own seeded RNG and `game` lines
+//! appear in completion order. The summary and `RESULT` line are the same.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::board::{Board, BLACK};
 use crate::cli::{self, Args};
@@ -29,6 +36,19 @@ pub struct Config {
     pub komi: f32,
     pub seed: u64,
     pub out_dir: PathBuf,
+    /// Games played at once (see the module docs).
+    pub parallel: usize,
+}
+
+/// Default `--parallel-games` for a pair of seat specs.
+pub fn default_parallel(a: &str, b: &str) -> usize {
+    let gtp = a.starts_with("gtp:") || b.starts_with("gtp:");
+    let server = a.starts_with("server:") || b.starts_with("server:");
+    if server && !gtp {
+        32
+    } else {
+        1
+    }
 }
 
 pub struct Report {
@@ -169,9 +189,13 @@ impl Drop for GtpSeat {
 
 pub fn config_from_args(argv: &[String]) -> Result<Config, String> {
     let a = Args::parse(argv)?;
+    let sa = a.req("a")?.to_string();
+    let sb = a.req("b")?.to_string();
+    let parallel = a.usize("parallel-games", default_parallel(&sa, &sb))?.clamp(1, 128);
     Ok(Config {
-        a: a.req("a")?.to_string(),
-        b: a.req("b")?.to_string(),
+        a: sa,
+        b: sb,
+        parallel,
         size: a.usize("size", 9)?,
         games: a.usize("games", 400)?,
         visits: a.u32("visits", 400)?,
@@ -197,6 +221,9 @@ pub fn run(cfg: &Config) -> Result<Report, String> {
         return Err("games must be > 0".into());
     }
     fs::create_dir_all(&cfg.out_dir).map_err(|e| e.to_string())?;
+    if cfg.parallel.min(cfg.games) > 1 {
+        return run_parallel(cfg);
+    }
     let mut a = open_seat(&cfg.a)?;
     let mut b = open_seat(&cfg.b)?;
     let mut rng = Rng::new(cfg.seed);
@@ -241,17 +268,25 @@ pub fn run(cfg: &Config) -> Result<Report, String> {
             "game {} {} {}",
             i + 1,
             finished.result_text,
-            match finished.winner {
-                Winner::A => "A",
-                Winner::B => "B",
-                Winner::Draw => "=",
-            }
+            winner_char(finished.winner)
         );
         sgfs.push(path);
     }
+    Ok(summarize(cfg, a_wins, b_wins, draws, margin_sum, scored, sgfs))
+}
+
+fn summarize(
+    cfg: &Config,
+    a_wins: usize,
+    b_wins: usize,
+    draws: usize,
+    margin_sum: f64,
+    scored: usize,
+    sgfs: Vec<PathBuf>,
+) -> Report {
     let points = a_wins as f64 + 0.5 * draws as f64;
     let (elo, elo_lo, elo_hi) = elo_interval(points, cfg.games as f64);
-    Ok(Report {
+    Report {
         games: cfg.games,
         a_wins,
         b_wins,
@@ -262,7 +297,115 @@ pub fn run(cfg: &Config) -> Result<Report, String> {
         elo_hi,
         mean_margin_a: if scored == 0 { 0.0 } else { margin_sum / scored as f64 },
         sgfs,
-    })
+    }
+}
+
+/// Evaluator shared by every thread for a non-GTP spec. A server gets one
+/// connection per game thread so all their batches can be in flight at once.
+fn shared_eval(spec: &str, parallel: usize) -> Result<Option<Arc<dyn Evaluator>>, String> {
+    if spec.starts_with("gtp:") {
+        return Ok(None);
+    }
+    if let Some(path) = spec.strip_prefix("server:") {
+        return Ok(Some(Arc::new(eval::ServerEvaluator::connect_pool(path, parallel)?)));
+    }
+    Ok(Some(eval::open_evaluator(spec, 1)?))
+}
+
+fn seat_for(spec: &str, shared: &Option<Arc<dyn Evaluator>>) -> Result<Seat, String> {
+    match shared {
+        Some(eval) => Ok(Seat::Cpu(CpuSeat {
+            name: eval.name().to_string(),
+            eval: Arc::clone(eval),
+            searcher: Searcher::new(),
+        })),
+        None => open_seat(spec),
+    }
+}
+
+fn run_parallel(cfg: &Config) -> Result<Report, String> {
+    let mut parallel = cfg.parallel.min(cfg.games);
+    if !cfg.a.starts_with("server:") && !cfg.b.starts_with("server:") {
+        // CPU inference runs on the game threads: stay within the thread cap.
+        parallel = cli::clamp_threads(parallel);
+    }
+    let ea = shared_eval(&cfg.a, parallel)?;
+    let eb = shared_eval(&cfg.b, parallel)?;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<(Finished, PathBuf)>>> = Mutex::new((0..cfg.games).map(|_| None).collect());
+    let error: Mutex<Option<String>> = Mutex::new(None);
+    // A worker's search threads: the game threads are the parallelism.
+    let threads = 1;
+    std::thread::scope(|scope| {
+        for _ in 0..parallel {
+            let (ea, eb, next, results, error) = (&ea, &eb, &next, &results, &error);
+            scope.spawn(move || {
+                let work = || -> Result<(), String> {
+                    let mut a = seat_for(&cfg.a, ea)?;
+                    let mut b = seat_for(&cfg.b, eb)?;
+                    loop {
+                        if error.lock().map(|e| e.is_some()).unwrap_or(true) {
+                            return Ok(());
+                        }
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= cfg.games {
+                            return Ok(());
+                        }
+                        let mut rng = Rng::new(cfg.seed.wrapping_add((i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+                        let a_black = i % 2 == 0;
+                        let f = play_one(&mut a, &mut b, cfg.size, cfg.komi, cfg.visits, threads, a_black, &mut rng)?;
+                        let path = cfg.out_dir.join(format!("game_{:03}.sgf", i + 1));
+                        write_sgf(
+                            &path,
+                            cfg.size,
+                            cfg.komi,
+                            if a_black { a.name() } else { b.name() },
+                            if a_black { b.name() } else { a.name() },
+                            &f.moves,
+                            &f.result_text,
+                        )?;
+                        {
+                            let mut out = std::io::stdout().lock();
+                            let _ = writeln!(out, "game {} {} {}", i + 1, f.result_text, winner_char(f.winner));
+                        }
+                        results.lock().map_err(|_| "results lock".to_string())?[i] = Some((f, path));
+                    }
+                };
+                if let Err(e) = work() {
+                    if let Ok(mut slot) = error.lock() {
+                        slot.get_or_insert(e);
+                    }
+                }
+            });
+        }
+    });
+    if let Some(e) = error.into_inner().map_err(|_| "error lock".to_string())? {
+        return Err(e);
+    }
+    let (mut a_wins, mut b_wins, mut draws, mut margin_sum, mut scored) = (0, 0, 0, 0.0f64, 0usize);
+    let mut sgfs = Vec::with_capacity(cfg.games);
+    for r in results.into_inner().map_err(|_| "results lock".to_string())? {
+        let (f, path) = r.ok_or_else(|| "a match game did not finish".to_string())?;
+        match f.winner {
+            Winner::A => a_wins += 1,
+            Winner::B => b_wins += 1,
+            Winner::Draw => draws += 1,
+        }
+        if let Some(m) = f.margin_a {
+            margin_sum += m as f64;
+            scored += 1;
+        }
+        sgfs.push(path);
+    }
+    Ok(summarize(cfg, a_wins, b_wins, draws, margin_sum, scored, sgfs))
+}
+
+fn winner_char(w: Winner) -> &'static str {
+    match w {
+        Winner::A => "A",
+        Winner::B => "B",
+        Winner::Draw => "=",
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -589,6 +732,7 @@ mod tests {
             komi: 7.5,
             seed: 7,
             out_dir: dir.clone(),
+            parallel: 1,
         })
         .unwrap();
         assert_eq!(report.games, 2);
@@ -626,6 +770,50 @@ mod tests {
         link.play(crate::board::WHITE, 5, crate::board::PASS).unwrap();
         drop(link);
         thr.join().unwrap();
+    }
+
+    #[test]
+    fn gpu_gating_two_servers_parallel() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("gontrain-match-srv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sa = dir.join("a.sock");
+        let sb = dir.join("b.sock");
+        let la = UnixListener::bind(&sa).unwrap();
+        let lb = UnixListener::bind(&sb).unwrap();
+        std::thread::spawn(move || eval::serve_mock(la, 0.0));
+        std::thread::spawn(move || eval::serve_mock(lb, 0.2));
+        let a = format!("server:{}", sa.display());
+        let b = format!("server:{}", sb.display());
+        assert_eq!(default_parallel(&a, &b), 32);
+        assert_eq!(default_parallel(&a, "gtp:gnugo"), 1);
+        assert_eq!(default_parallel("cpu:x", "cpu:y"), 1);
+        let cfg = Config {
+            a,
+            b,
+            size: 5,
+            games: 6,
+            visits: 16,
+            threads: 1,
+            komi: 7.5,
+            seed: 3,
+            out_dir: dir.join("sgf"),
+            parallel: 4,
+        };
+        let report = run(&cfg).unwrap();
+        assert_eq!(report.games, 6);
+        assert_eq!(report.a_wins + report.b_wins + report.draws, 6);
+        assert_eq!(report.sgfs.len(), 6);
+        for (i, p) in report.sgfs.iter().enumerate() {
+            assert!(p.ends_with(format!("game_{:03}.sgf", i + 1)));
+            let t = fs::read_to_string(p).unwrap();
+            assert!(t.contains("PB[server:") && t.contains("SZ[5]"), "{t}");
+        }
+        // Colours alternate by game index: A is Black in odd-numbered games.
+        let g1 = fs::read_to_string(&report.sgfs[0]).unwrap();
+        assert!(g1.contains(&format!("PB[server:{}]", sa.display())), "{g1}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

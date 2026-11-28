@@ -5,7 +5,7 @@ use std::time::Instant;
 use gontrain::board::{self, Board};
 use gontrain::cli::{self, Args};
 use gontrain::coord::{self, to_gtp};
-use gontrain::eval::{self, Evaluator};
+use gontrain::eval;
 use gontrain::features;
 use gontrain::game::Game;
 use gontrain::json::Json;
@@ -59,10 +59,12 @@ fn usage() {
 gontrain {VERSION}
   selfplay --size N --games K --evaluator uniform|cpu:NET|server:SOCK
            [--threads T] [--parallel-games M] [--full-visits 400] [--fast-visits 80]
-           [--out DIR] [--run ID] [--seed S]
+           [--out DIR] [--run ID] [--seed S] [--forced-playouts on|off|K (2)]
+           [--prune-policy on|off] [--policy-temp 1.03] [--fast-reuse on|off]
+           [--gtd-version 2|1] [--profile]
   match --a SPEC --b SPEC --size N --games K [--visits V] [--threads T]
-        [--komi K] [--seed S] [--out DIR]
-        SPEC = uniform | cpu:NET | gtp:COMMAND
+        [--komi K] [--seed S] [--out DIR] [--parallel-games P]
+        SPEC = uniform | cpu:NET | server:SOCK | gtp:COMMAND
   gtp --net NET [--visits V | --time SECONDS] [--threads T] [--seed S]
   serve --net NET [--port 8642] [--bind 127.0.0.1] [--visits V] [--threads T]
   nneval --net NET --size N [--moves \"D4 C3 ...\"] [--komi K]
@@ -70,7 +72,7 @@ gontrain {VERSION}
   bench-nn [--batch 1] [--batches 1,32] [--f 64] [--b 6] [--size 9] [--seconds 1]
   bench-board [--seconds 0.5] [--seed S]
   perft   alias of bench-board
-  mock-evalserver --socket SOCK [--bias 0.0]   instant fake GPU eval server (tests, profiling)"
+  mock-evalserver --socket SOCK [--bias 0.0] [--report SECONDS]   instant fake GPU eval server (tests, profiling)"
     );
 }
 
@@ -117,7 +119,17 @@ fn mock_evalserver(argv: &[String]) -> Result<(), String> {
     let _ = std::fs::remove_file(path);
     let listener = std::os::unix::net::UnixListener::bind(path).map_err(|e| format!("bind {path}: {e}"))?;
     eprintln!("mock evalserver listening on {path}");
-    eval::serve_mock(listener, bias);
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    if let Some(secs) = a.opt("report") {
+        // `--report S`: print the running count of served positions every S seconds.
+        let secs: f64 = secs.parse().map_err(|_| "--report expects seconds".to_string())?;
+        let c = std::sync::Arc::clone(&served);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs_f64(secs.max(0.1)));
+            eprintln!("served {}", c.load(std::sync::atomic::Ordering::Relaxed));
+        });
+    }
+    eval::serve_mock_counted(listener, bias, Some(served));
     Ok(())
 }
 

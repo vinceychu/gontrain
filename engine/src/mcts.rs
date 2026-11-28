@@ -7,8 +7,16 @@
 //! Virtual loss treats an in-flight child as a win for itself.
 //!
 //! A fresh root's network evaluation counts as one visit; the search then runs
-//! `visits - 1` simulations. Reusing the tree adds `visits` more and does not
-//! redraw Dirichlet noise on that same root.
+//! `visits - 1` simulations. Reusing the tree adds `visits` more (or, with
+//! `count_reused`, tops the root up to `visits`) and does not redraw Dirichlet
+//! noise on that same root.
+//!
+//! The search is resumable: [`Searcher::begin`], then rounds of
+//! [`Searcher::gather`] (descend, encode leaves into a caller batch) and
+//! [`Searcher::finish`] (expand + back up with the evaluator's heads) until
+//! [`Searcher::done`]. Self-play uses that to put many games in one evaluator call.
+//! [`Searcher::search`] is the blocking wrapper. Children live contiguously in one
+//! node arena.
 
 use crate::board::{Board, PASS};
 use crate::eval::Evaluator;
@@ -42,6 +50,9 @@ pub struct SearchOpts {
     pub forced_k: f32,
     /// Root policy softmax temperature (applied to the priors as `P^(1/T)`). 1 = off.
     pub root_policy_temp: f32,
+    /// On a reused tree, stop at `visits` total root visits (KataGo's budget) instead
+    /// of adding `visits` more. Off = add `visits` more (play default).
+    pub count_reused: bool,
 }
 
 impl Default for SearchOpts {
@@ -58,6 +69,7 @@ impl Default for SearchOpts {
             batch: 8,
             forced_k: 0.0,
             root_policy_temp: 1.0,
+            count_reused: false,
         }
     }
 }
@@ -298,7 +310,8 @@ impl Searcher {
         self.own_sum.resize(board.n2(), 0.0);
         self.own_n = 0;
         if same {
-            self.target = self.nodes[self.root as usize].visits.saturating_add(want);
+            let cur = self.nodes[self.root as usize].visits;
+            self.target = if opts.count_reused { cur.max(want) } else { cur.saturating_add(want) };
             self.prep_root(board.n(), opts, rng);
             return;
         }
@@ -1254,5 +1267,208 @@ mod policy_tests {
         let p = policy_target(&moves, 2);
         assert!((p[0] - (1.0 / 3.0)).abs() < 1e-4, "{}", p[0]);
         assert!((p[1] - (2.0 / 3.0)).abs() < 1e-4, "{}", p[1]);
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use crate::eval::UniformEvaluator;
+
+    /// Fixed logits: `peak` on one point, 0 elsewhere; win 0.5.
+    struct Peaked {
+        point: usize,
+        peak: f32,
+    }
+
+    impl Evaluator for Peaked {
+        fn evaluate(&self, n: usize, _planes: &[f32], globals: &[f32]) -> Result<Vec<HeadOut>, String> {
+            let n2 = n * n;
+            Ok((0..globals.len() / GLOBALS)
+                .map(|_| {
+                    let mut l = vec![0.0; n2 + 1];
+                    if self.point < n2 {
+                        l[self.point] = self.peak;
+                    }
+                    HeadOut { policy_logits: l, win: 0.5, score: 0.0, ownership: vec![0.0; n2] }
+                })
+                .collect())
+        }
+        fn name(&self) -> &str {
+            "peaked"
+        }
+    }
+
+    fn opts(visits: u32, forced_k: f32) -> SearchOpts {
+        SearchOpts { visits, forced_k, ..SearchOpts::default() }
+    }
+
+    #[test]
+    fn forced_playouts_reach_every_child() {
+        let b = Board::new(5, 7.5);
+        let ev = Peaked { point: 12, peak: 4.0 };
+        let mut rng = Rng::new(1);
+        let mut s = Searcher::new();
+        let r = s.search(&b, &ev, &opts(300, 0.0), &mut rng).unwrap();
+        let starved = r.moves.iter().filter(|m| m.visits == 0).count();
+        assert!(starved > 0, "peaked policy without forcing leaves some children unvisited");
+
+        let mut s = Searcher::new();
+        let r = s.search(&b, &ev, &opts(300, FORCED_PLAYOUTS_K), &mut rng).unwrap();
+        let total: u32 = r.moves.iter().map(|m| m.visits).sum();
+        assert_eq!(total + 1, r.root_visits);
+        for m in &r.moves {
+            let need = (FORCED_PLAYOUTS_K * m.prior * total as f32).sqrt().floor() as u32;
+            assert!(m.visits + 1 >= need, "move {} visits {} < forced {need}", m.mv, m.visits);
+            assert!(m.visits > 0);
+        }
+    }
+
+    #[test]
+    fn pruning_removes_forced_visits_only_from_non_best() {
+        let b = Board::new(5, 7.5);
+        let ev = Peaked { point: 12, peak: 4.0 };
+        let mut rng = Rng::new(2);
+        let mut s = Searcher::new();
+        let o = opts(300, FORCED_PLAYOUTS_K);
+        let r = s.search(&b, &ev, &o, &mut rng).unwrap();
+        let pruned = s.pruned_visits(&o);
+        assert_eq!(pruned.len(), r.moves.len());
+        let best = (0..r.moves.len()).max_by_key(|&i| (r.moves[i].visits, std::cmp::Reverse(i))).unwrap();
+        assert_eq!(pruned[best], r.moves[best].visits, "best keeps all visits");
+        assert_eq!(r.moves[best].mv, 12);
+        let raw: u32 = r.moves.iter().map(|m| m.visits).sum();
+        let kept: u32 = pruned.iter().sum();
+        assert!(kept < raw, "{kept} < {raw}");
+        for (m, &p) in r.moves.iter().zip(&pruned) {
+            assert!(p <= m.visits);
+            assert_ne!(p, 1, "1-visit children are dropped");
+        }
+        let t = policy_target_from_visits(&r.moves, &pruned, 25);
+        assert!((t.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!(t[12] > 0.5, "target concentrates on the best move: {}", t[12]);
+        // Off: unchanged visits.
+        assert_eq!(s.pruned_visits(&opts(300, 0.0)), r.moves.iter().map(|m| m.visits).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn root_temperature_matches_softmax_over_t() {
+        let b = Board::new(3, 7.5);
+        let ev = Peaked { point: 4, peak: 2.0 };
+        let mut rng = Rng::new(3);
+        let mut s = Searcher::new();
+        let o = SearchOpts { visits: 1, root_policy_temp: 1.03, ..SearchOpts::default() };
+        let r = s.search(&b, &ev, &o, &mut rng).unwrap();
+        let t = 1.03f32;
+        // 8 points and pass at logit 0, one point at logit 2: softmax(l / T).
+        let z = 9.0 + (2.0f32 / t).exp();
+        let expect_peak = (2.0f32 / t).exp() / z;
+        let peak = r.moves.iter().find(|m| m.mv == 4).unwrap();
+        assert!((peak.base_prior - expect_peak).abs() < 1e-5, "{} vs {expect_peak}", peak.base_prior);
+        assert!((peak.prior - peak.base_prior).abs() < 1e-7, "no noise");
+        let sum: f32 = r.moves.iter().map(|m| m.base_prior).sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+        // T = 1 keeps the plain softmax.
+        let mut s = Searcher::new();
+        let r = s.search(&b, &ev, &SearchOpts { visits: 1, ..SearchOpts::default() }, &mut rng).unwrap();
+        let peak1 = r.moves.iter().find(|m| m.mv == 4).unwrap().base_prior;
+        assert!((peak1 - 2.0f32.exp() / (9.0 + 2.0f32.exp())).abs() < 1e-5);
+        assert!(peak1 > peak.base_prior, "temperature > 1 flattens the root policy");
+    }
+
+    #[test]
+    fn non_root_nodes_get_their_own_fpu_base() {
+        let b = Board::new(5, 7.5);
+        struct Win(f32);
+        impl Evaluator for Win {
+            fn evaluate(&self, n: usize, _p: &[f32], g: &[f32]) -> Result<Vec<HeadOut>, String> {
+                let n2 = n * n;
+                Ok((0..g.len() / GLOBALS)
+                    .map(|_| HeadOut { policy_logits: vec![0.0; n2 + 1], win: self.0, score: 0.0, ownership: vec![0.0; n2] })
+                    .collect())
+            }
+            fn name(&self) -> &str {
+                "win"
+            }
+        }
+        let mut s = Searcher::new();
+        let mut rng = Rng::new(4);
+        s.search(&b, &Win(0.7), &opts(40, 0.0), &mut rng).unwrap();
+        let expanded: Vec<&Node> = s.nodes.iter().filter(|n| n.expanded && !n.terminal).collect();
+        assert!(expanded.len() > 2);
+        for n in expanded {
+            assert!((n.nn_util - 0.7).abs() < 1e-6, "nn_util {}", n.nn_util);
+        }
+    }
+
+    #[test]
+    fn gather_finish_and_abandon() {
+        let b = Board::new(5, 7.5);
+        let mut s = Searcher::new();
+        let mut rng = Rng::new(5);
+        let o = opts(50, 0.0);
+        s.begin(&b, &o, &mut rng);
+        let (mut planes, mut globals) = (Vec::new(), Vec::new());
+        assert_eq!(s.gather(&b, &o, &mut planes, &mut globals), 1, "fresh root is evaluated alone");
+        assert_eq!(planes.len(), PLANES * 25);
+        let heads = UniformEvaluator.evaluate(5, &planes, &globals).unwrap();
+        s.finish(&heads, &o, &mut rng);
+        planes.clear();
+        globals.clear();
+        let k = s.gather(&b, &o, &mut planes, &mut globals);
+        assert_eq!(k, o.batch);
+        assert_eq!(globals.len(), k * GLOBALS);
+        assert!(s.nodes.iter().any(|n| n.vl > 0));
+        s.abandon();
+        assert!(s.nodes.iter().all(|n| n.vl == 0), "virtual loss undone");
+        while !s.done() {
+            planes.clear();
+            globals.clear();
+            let k = s.gather(&b, &o, &mut planes, &mut globals);
+            let heads = UniformEvaluator.evaluate(5, &planes, &globals).unwrap();
+            assert_eq!(heads.len(), k);
+            s.finish(&heads, &o, &mut rng);
+        }
+        let r = s.result(5);
+        assert_eq!(r.root_visits, 50);
+        assert!(s.nodes.iter().all(|n| n.vl == 0));
+    }
+
+    #[test]
+    fn count_reused_tops_up_to_the_budget() {
+        let mut b = Board::new(5, 7.5);
+        let mut s = Searcher::new();
+        let mut rng = Rng::new(7);
+        let r = s.search(&b, &UniformEvaluator, &opts(200, 0.0), &mut rng).unwrap();
+        let mv = select_move(&r.moves, 0.0, &mut rng);
+        b.play(mv).unwrap();
+        s.advance(mv);
+        let cur = s.nodes[s.root as usize].visits;
+        assert!(cur > 1);
+        let o = SearchOpts { visits: cur + 5, count_reused: true, ..opts(0, 0.0) };
+        let r2 = s.search(&b, &UniformEvaluator, &o, &mut rng).unwrap();
+        assert_eq!(r2.root_visits, cur + 5);
+        let o = SearchOpts { visits: 1, count_reused: true, ..opts(0, 0.0) };
+        let r3 = s.search(&b, &UniformEvaluator, &o, &mut rng).unwrap();
+        assert_eq!(r3.root_visits, cur + 5, "already over budget: no new visits");
+    }
+
+    #[test]
+    fn tree_reuse_keeps_children_contiguous() {
+        let mut b = Board::new(5, 7.5);
+        let mut s = Searcher::new();
+        let mut rng = Rng::new(6);
+        let o = opts(64, 0.0);
+        let r = s.search(&b, &UniformEvaluator, &o, &mut rng).unwrap();
+        let mv = select_move(&r.moves, 0.0, &mut rng);
+        b.play(mv).unwrap();
+        s.advance(mv);
+        let before = s.nodes[s.root as usize].visits;
+        assert!(before > 0, "advanced into a searched subtree");
+        let r2 = s.search(&b, &UniformEvaluator, &o, &mut rng).unwrap();
+        assert_eq!(r2.root_visits, before + 64);
+        for m in &r2.moves {
+            assert!(b.is_legal(m.mv));
+        }
     }
 }
