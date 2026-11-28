@@ -417,8 +417,9 @@ fn post_analyze(state: &State, body: &str) -> Result<Json, (u16, Json)> {
     let game = Game::from_moves(size, komi, &moves).map_err(|e| (400, illegal(&e)))?;
     let mut searcher = Searcher::new();
     let opts = opts(visits, threads);
+    let eval = store.eval.clone();
     let result = searcher
-        .search(game.board(), store.eval.as_ref(), &opts, &mut store.rng)
+        .search(game.board(), eval.as_ref(), &opts, &mut store.rng)
         .map_err(|e| (500, err_json(&e)))?;
     Ok(analyze_json(size, &result))
 }

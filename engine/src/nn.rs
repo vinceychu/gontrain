@@ -1115,7 +1115,7 @@ mod tests {
         // N=2, C=1: four points. Only point 0 is on the mask and nonzero.
         // A gpool that averaged the masked-off zeros would score 5, not 20.
         let s = forward_scalar(&net, &[1.0, 0.0, 0.0, 0.0], &[0.0], 1, 2).unwrap();
-        assert!((s[0].policy_logits[2] - 1.0).abs() < 1e-4, "masked pass {}", s[0].policy_logits[2]);
+        assert!((s[0].policy_logits[4] - 1.0).abs() < 1e-4, "masked pass {}", s[0].policy_logits[4]); // PASS = N*N
         assert!((s[0].score - 20.0).abs() < 1e-3, "masked score {}", s[0].score);
     }
 

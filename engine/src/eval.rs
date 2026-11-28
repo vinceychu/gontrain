@@ -138,7 +138,7 @@ pub fn open_evaluator(spec: &str, threads: usize) -> Result<Arc<dyn Evaluator>, 
         return Ok(Arc::new(UniformEvaluator));
     }
     if let Some(path) = spec.strip_prefix("cpu:") {
-        let net = Net::load(path)?;
+        let net = Net::load(std::path::Path::new(path))?;
         return Ok(Arc::new(CpuEvaluator::new(net, threads)));
     }
     if let Some(path) = spec.strip_prefix("server:") {
@@ -300,7 +300,7 @@ impl Evaluator for Batcher {
             if should && pending > 0 {
                 if let Some(grabbed) = grab_pending(&mut guard, n, self.max_positions) {
                     drop(guard);
-                    let merged = run_grabbed(&self.inner, n, &grabbed);
+                    let merged = run_grabbed(self.inner.as_ref(), n, &grabbed);
                     guard = self.mu.lock().map_err(|_| "batcher lock".to_string())?;
                     store_grabbed(&mut guard, grabbed, merged);
                     self.cv.notify_all();

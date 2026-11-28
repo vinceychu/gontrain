@@ -193,7 +193,7 @@ fn nneval(argv: &[String]) -> Result<(), String> {
     if !(2..=19).contains(&size) {
         return Err("bad size".into());
     }
-    let net = Net::load(path)?;
+    let net = Net::load(std::path::Path::new(path))?;
     let mut game = Game::new(size, komi);
     if let Some(list) = a.opt("moves") {
         for tok in list.split_whitespace() {

@@ -618,7 +618,7 @@ mod tests {
             }
             Choice::Resign => panic!("uniform engine resigned"),
         }
-        link.play(WHITE, 5, crate::board::PASS).unwrap();
+        link.play(crate::board::WHITE, 5, crate::board::PASS).unwrap();
         drop(link);
         thr.join().unwrap();
     }
