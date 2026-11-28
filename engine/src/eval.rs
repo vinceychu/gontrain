@@ -43,8 +43,12 @@ pub struct CpuEvaluator {
 
 impl CpuEvaluator {
     pub fn new(net: Net, threads: usize) -> Self {
+        Self::from_shared(Arc::new(net), threads)
+    }
+
+    pub fn from_shared(net: Arc<Net>, threads: usize) -> Self {
         Self {
-            net: Arc::new(net),
+            net,
             threads: threads.max(1),
         }
     }

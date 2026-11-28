@@ -408,15 +408,16 @@ fn worker(
                     break;
                 }
                 let mut b = board.clone();
-                match descend(&mut g.nodes, g.root, &mut b, opts.cpuct, opts.fpu_reduction) {
+                let root = g.root;
+                match descend(&mut g.nodes, root, &mut b, opts.cpuct, opts.fpu_reduction) {
                     Descend::Blocked => {
                         blocked = true;
                         break;
                     }
                     Descend::Terminal { path } => {
                         let tv = terminal_value(&b, opts.score_utility);
-                        backup(&mut g.nodes, &path, g.root, tv.util, tv.win, tv.score);
-                        add_own(&mut g.own_sum, &mut g.own_n, &tv.own, &path);
+                        backup(&mut g.nodes, &path, root, tv.util, tv.win, tv.score);
+                        add_own_at(&mut g, &tv.own, &path);
                     }
                     Descend::Leaf { path } => {
                         g.inflight += 1;
@@ -444,7 +445,8 @@ fn worker(
         match evaled {
             Err(e) => {
                 for (path, _) in &leaves {
-                    undo_vl(&mut g.nodes, path, g.root);
+                    let root = g.root;
+                    undo_vl(&mut g.nodes, path, root);
                 }
                 g.inflight = g.inflight.saturating_sub(leaves.len() as u32);
                 g.err = Some(e);
@@ -458,15 +460,16 @@ fn worker(
                     } else if let Some(head) = item.head {
                         expand_from_head(&mut g.nodes, leaf, &item.board, &head, opts);
                     }
+                    let root = g.root;
                     backup(
                         &mut g.nodes,
                         &item.path,
-                        g.root,
+                        root,
                         item.util,
                         item.win,
                         item.score,
                     );
-                    add_own(&mut g.own_sum, &mut g.own_n, &item.own, &item.path);
+                    add_own_at(&mut g, &item.own, &item.path);
                     g.inflight = g.inflight.saturating_sub(1);
                 }
             }
@@ -706,6 +709,10 @@ fn undo_vl(nodes: &mut [Node], path: &[u32], root: u32) {
             nodes[idx as usize].vl = nodes[idx as usize].vl.saturating_sub(1);
         }
     }
+}
+
+fn add_own_at(g: &mut MtShared, own: &[f32], path: &[u32]) {
+    add_own(&mut g.own_sum, &mut g.own_n, own, path);
 }
 
 fn add_own(sum: &mut [f32], n: &mut u32, own: &[f32], path: &[u32]) {

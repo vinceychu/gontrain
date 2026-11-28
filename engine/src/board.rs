@@ -666,9 +666,16 @@ impl Board {
             return Err("board not empty".into());
         }
         let pts = handicap_points(self.n(), count);
+        let mut seen = vec![false; self.n2()];
         for &p in &pts {
             let i = p as usize;
-            self.stones[i] = BLACK;
+            if i >= self.n2() || seen[i] {
+                return Err("handicap does not fit this board size".into());
+            }
+            seen[i] = true;
+        }
+        for &p in &pts {
+            self.stones[p as usize] = BLACK;
         }
         self.rebuild_groups();
         self.history.clear();
@@ -687,13 +694,18 @@ impl Board {
         if self.moves != 0 || self.stones[..self.n2()].iter().any(|&s| s != EMPTY) {
             return Err("board not empty".into());
         }
+        let mut seen = vec![false; self.n2()];
         for &p in pts {
-            if p as usize >= self.n2() {
+            let i = p as usize;
+            if i >= self.n2() {
                 return Err("offboard".into());
             }
-            if self.stones[p as usize] != EMPTY {
+            if seen[i] {
                 return Err("duplicate".into());
             }
+            seen[i] = true;
+        }
+        for &p in pts {
             self.stones[p as usize] = BLACK;
         }
         self.rebuild_groups();

@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gontrain</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0; min-height: 100vh;
+      background: #1b1a17; color: #f3efe4;
+      font: 16px/1.4 system-ui, sans-serif;
+      display: flex; flex-direction: column; align-items: center; gap: 12px;
+      padding: 24px 12px;
+    }
+    h1 { font-size: 20px; font-weight: 600; margin: 0; }
+    #status { min-height: 1.4em; color: #d7c7a1; }
+    #board {
+      display: grid;
+      grid-template-columns: repeat(9, 40px);
+      background: #dcb35c;
+      padding: 8px;
+      border-radius: 4px;
+      touch-action: manipulation;
+    }
+    button.pt {
+      width: 40px; height: 40px; padding: 0;
+      border: 0; background: transparent; cursor: pointer;
+      background-image:
+        linear-gradient(#3a2a14, #3a2a14),
+        linear-gradient(#3a2a14, #3a2a14);
+      background-size: 1px 100%, 100% 1px;
+      background-position: center, center;
+      background-repeat: no-repeat;
+    }
+    button.pt .stone {
+      width: 32px; height: 32px; margin: auto; border-radius: 50%;
+      display: block;
+    }
+    .b { background: #161616; box-shadow: inset 0 0 0 1px #000; }
+    .w { background: #f7f4ee; box-shadow: inset 0 0 0 1px #bbb; }
+    .row { display: flex; gap: 8px; }
+    button.act {
+      background: #2c2a26; color: inherit; border: 1px solid #5c564c;
+      border-radius: 4px; padding: 8px 14px; cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <h1>Gontrain 9×9</h1>
+  <div id="status">loading…</div>
+  <div id="board"></div>
+  <div class="row">
+    <button class="act" id="pass" type="button">Pass</button>
+    <button class="act" id="new" type="button">New game</button>
+  </div>
+  <script type="module">
+    import { init, newGame, play, genmove, passPoint } from "./gontrain.js";
+
+    const N = 9;
+    const VISITS = 16;
+    const status = document.querySelector("#status");
+    const boardEl = document.querySelector("#board");
+    let game = 0;
+    let cells = [];
+    let busy = false;
+    let over = false;
+
+    function draw(flat, toMove) {
+      for (let i = 0; i < N * N; i++) {
+        const ch = flat[i];
+        cells[i].innerHTML = ch === "X" ? '<i class="stone b"></i>'
+          : ch === "O" ? '<i class="stone w"></i>' : "";
+      }
+      status.textContent = over ? "game over" : (toMove === "B" ? "your move (black)" : "white to move");
+    }
+
+    async function engineMove() {
+      busy = true;
+      status.textContent = "thinking…";
+      const res = await genmove(game, VISITS);
+      busy = false;
+      if (!res.ok) {
+        status.textContent = res.error || "genmove failed";
+        return;
+      }
+      const st = res.state;
+      over = !!st.game_over;
+      draw(st.board, st.to_move);
+      const wr = typeof res.winrate === "number" ? res.winrate.toFixed(3) : "?";
+      const sc = typeof res.scoreLead === "number" ? res.scoreLead.toFixed(1) : "?";
+      if (!over) status.textContent = `you to move · white played ${res.move} · winrate ${wr} · score ${sc}`;
+    }
+
+    async function human(point) {
+      if (busy || over) return;
+      busy = true;
+      const res = await play(game, point);
+      busy = false;
+      if (res.ok === false) {
+        status.textContent = `illegal: ${res.reason || res.error}`;
+        return;
+      }
+      over = !!res.game_over;
+      draw(res.board, res.to_move);
+      if (!over && res.to_move === "W") await engineMove();
+    }
+
+    function build() {
+      boardEl.innerHTML = "";
+      cells = [];
+      for (let r = 0; r < N; r++) {
+        for (let c = 0; c < N; c++) {
+          const i = r * N + c;
+          const b = document.createElement("button");
+          b.className = "pt";
+          b.type = "button";
+          b.addEventListener("click", () => human(i));
+          boardEl.appendChild(b);
+          cells.push(b);
+        }
+      }
+    }
+
+    async function start() {
+      over = false;
+      busy = false;
+      game = newGame(N, 7.5);
+      draw(".".repeat(N * N), "B");
+    }
+
+    document.querySelector("#pass").addEventListener("click", () => human(passPoint(N)));
+    document.querySelector("#new").addEventListener("click", () => start());
+
+    try {
+      await init("./gontrain.wasm");
+      build();
+      await start();
+    } catch (err) {
+      status.textContent = String(err && err.message ? err.message : err);
+    }
+  </script>
+</body>
+</html>

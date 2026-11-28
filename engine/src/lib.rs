@@ -6,6 +6,7 @@ pub mod cli;
 pub mod coord;
 pub mod eval;
 pub mod features;
+pub mod game;
 pub mod gtd;
 pub mod json;
 pub mod mcts;
