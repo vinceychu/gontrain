@@ -56,7 +56,10 @@ pub struct MoveStat {
     pub visits: u32,
     pub winrate: f32,
     pub score_lead: f32,
+    /// Prior used during search. Includes Dirichlet noise at a noised root.
     pub prior: f32,
+    /// Prior before root noise. Equal to `prior` when noise was not applied.
+    pub base_prior: f32,
     pub pv: Vec<u16>,
 }
 
@@ -83,6 +86,7 @@ pub struct Searcher {
 struct Node {
     mv: u16,
     prior: f32,
+    base_prior: f32,
     visits: u32,
     util_sum: f32,
     win_sum: f32,
@@ -343,6 +347,7 @@ impl Searcher {
                 winrate,
                 score_lead,
                 prior: ch.prior,
+                base_prior: ch.base_prior,
                 pv: build_pv(&self.nodes, c, n2),
             });
         }
@@ -885,6 +890,7 @@ impl Node {
         Self {
             mv,
             prior,
+            base_prior: prior,
             visits: 0,
             util_sum: 0.0,
             win_sum: 0.0,
@@ -948,6 +954,61 @@ pub fn select_move(moves: &[MoveStat], temp: f32, rng: &mut Rng) -> u16 {
     moves[moves.len() - 1].mv
 }
 
+/// Normalised root visit distribution, pass in the last slot.
+///
+/// Each visit is reweighted by `base_prior / prior`. With Dirichlet noise the
+/// search prior is inflated or deflated and the ratio puts that mass back, so
+/// the training target is the visit distribution with the noise effect taken
+/// out. When noise is off the ratio is 1 and this is the plain visit share.
+/// Moves that were never visited stay 0. A zero-visit root falls back to the
+/// clean priors (the root network policy).
+pub fn policy_target(moves: &[MoveStat], n2: usize) -> Vec<f32> {
+    let mut p = vec![0f32; n2 + 1];
+    let mut sum = 0f64;
+    for m in moves {
+        let idx = if m.mv == PASS || m.mv as usize >= n2 {
+            n2
+        } else {
+            m.mv as usize
+        };
+        let ratio = if m.prior > 1e-8 {
+            (m.base_prior / m.prior).clamp(0.0, 1.0e6)
+        } else if m.base_prior <= 1e-8 {
+            1.0
+        } else {
+            0.0
+        };
+        let w = m.visits as f32 * ratio;
+        p[idx] += w;
+        sum += w as f64;
+    }
+    if sum > 0.0 {
+        let inv = (1.0 / sum) as f32;
+        for x in &mut p {
+            *x *= inv;
+        }
+        return p;
+    }
+    let mut s = 0f64;
+    for m in moves {
+        let idx = if m.mv == PASS || m.mv as usize >= n2 {
+            n2
+        } else {
+            m.mv as usize
+        };
+        let w = m.base_prior.max(0.0);
+        p[idx] += w;
+        s += w as f64;
+    }
+    if s > 0.0 {
+        let inv = (1.0 / s) as f32;
+        for x in &mut p {
+            *x *= inv;
+        }
+    }
+    p
+}
+
 pub fn ranked(moves: &[MoveStat]) -> Vec<&MoveStat> {
     let mut idx: Vec<usize> = (0..moves.len()).collect();
     idx.sort_by(|&a, &b| {
@@ -957,4 +1018,44 @@ pub fn ranked(moves: &[MoveStat]) -> Vec<&MoveStat> {
             .then_with(|| a.cmp(&b))
     });
     idx.into_iter().map(|i| &moves[i]).collect()
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use crate::board::PASS;
+
+    fn ms(mv: u16, visits: u32, prior: f32, base: f32) -> MoveStat {
+        MoveStat {
+            mv,
+            visits,
+            winrate: 0.5,
+            score_lead: 0.0,
+            prior,
+            base_prior: base,
+            pv: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn visit_share_when_noise_is_off() {
+        let moves = vec![ms(0, 3, 0.5, 0.5), ms(1, 1, 0.25, 0.25), ms(PASS, 0, 0.25, 0.25)];
+        let p = policy_target(&moves, 2);
+        assert_eq!(p.len(), 3);
+        assert!((p[0] - 0.75).abs() < 1e-5);
+        assert!((p[1] - 0.25).abs() < 1e-5);
+        assert!(p[2].abs() < 1e-5);
+        let s: f32 = p.iter().sum();
+        assert!((s - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn noise_reweight_restores_clean_prior_ratio() {
+        // Same visits, but move 0's prior was doubled by noise. The target
+        // should give it half the visit weight of an un-noised reading.
+        let moves = vec![ms(0, 10, 0.50, 0.25), ms(1, 10, 0.25, 0.25)];
+        let p = policy_target(&moves, 2);
+        assert!((p[0] - (1.0 / 3.0)).abs() < 1e-4, "{}", p[0]);
+        assert!((p[1] - (2.0 / 3.0)).abs() < 1e-4, "{}", p[1]);
+    }
 }
