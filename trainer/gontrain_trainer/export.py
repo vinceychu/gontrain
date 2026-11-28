@@ -216,7 +216,7 @@ def _dump_ref(model: GoNet, N: int, path: str, n_pos: int = 4) -> None:
                 "globals": globs[0].numpy().astype(float).tolist(),
                 "policy_logits": out["policy_logits"][0].numpy().astype(float).tolist(),
                 "value_logits": out["value_logits"][0].numpy().astype(float).tolist(),
-                "win_prob": float(torch.softmax(out["value_logits"], 1)[0, 1]),
+                "win_prob": float(torch.softmax(out["value_logits"], 1)[0, 0]),
                 "score": float(out["score"][0]),
                 "ownership": out["ownership"][0].numpy().astype(float).tolist(),
             })

@@ -14,7 +14,7 @@ Losses (all means over the batch):
             (fast-search positions have weight 0). Off-board points and
             points marked illegal (plane 6) are masked to -inf first,
             matching engine-side masking; PASS is always allowed.
-  value     CE on win/loss (value > 0 -> class 1).
+  value     CE on win/loss (value > 0 -> class 0 (DESIGN.md: o[0] = win logit)).
   score     smooth-L1 (Huber) on score/20, i.e. errors measured in units of
             20 points so typical margins are O(1).
   ownership mean per-point squared error x 1.5:  implemented as
@@ -149,7 +149,7 @@ def main() -> None:
         planes = batch["planes"].to(device, non_blocking=True)
         globs = batch["globals"].to(device, non_blocking=True)
         pol_t = batch["policy"].to(device, non_blocking=True)
-        val_t = (batch["value"].to(device) > 0).long()
+        val_t = (batch["value"].to(device) <= 0).long()  # class 0 = win
         score_t = batch["score"].to(device, non_blocking=True)
         own_t = batch["ownership"].to(device, non_blocking=True)
         w_t = batch["weight"].to(device, non_blocking=True)

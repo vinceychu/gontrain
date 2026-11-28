@@ -67,7 +67,7 @@ class GoNet(nn.Module):
 
     forward(planes, globals) -> dict with:
       policy_logits  [n, N*N+1]
-      value_logits   [n, 2]        (index 1 = side-to-move win logit)
+      value_logits   [n, 2]        (index 0 = side-to-move win logit, DESIGN.md)
       score          [n]          (points, side to move; = 20 * o[2])
       ownership      [n, N*N]      (tanh)
     """

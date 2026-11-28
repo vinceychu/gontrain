@@ -297,15 +297,16 @@ def test_evalserver_roundtrip(tmp_path):
         with torch.no_grad():
             out = net(pt, gt)
         pol = out["policy_logits"].numpy()
-        win = torch.softmax(out["value_logits"], 1)[:, 1].numpy()
+        win = torch.softmax(out["value_logits"], 1)[:, 0].numpy()
+        tol = 2e-3 if torch.cuda.is_available() else 1e-5  # server runs fp16 on CUDA
         sco = out["score"].numpy()
         own = out["ownership"].numpy()
 
         for i in range(n):
             got = arr[i]
-            assert np.allclose(got[: N * N + 1], pol[i], atol=1e-5)
-            assert abs(got[N * N + 1] - win[i]) < 1e-5
-            assert abs(got[N * N + 2] - sco[i]) < 1e-4
-            assert np.allclose(got[N * N + 3:], own[i], atol=1e-5)
+            assert np.allclose(got[: N * N + 1], pol[i], atol=tol)
+            assert abs(got[N * N + 1] - win[i]) < tol
+            assert abs(got[N * N + 2] - sco[i]) < 20 * tol
+            assert np.allclose(got[N * N + 3:], own[i], atol=tol)
     finally:
         conn.close()

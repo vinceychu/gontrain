@@ -148,7 +148,7 @@ def run_batch(items: list[_Item], holder: ModelHolder) -> None:
         with torch.no_grad():
             out = model(pt, gt)
         pol = out["policy_logits"].float().cpu().numpy().astype("<f4")
-        val = torch.softmax(out["value_logits"].float(), dim=1)[:, 1].cpu().numpy().astype("<f4")
+        val = torch.softmax(out["value_logits"].float(), dim=1)[:, 0].cpu().numpy().astype("<f4")
         sco = out["score"].float().cpu().numpy().astype("<f4")
         own = out["ownership"].float().cpu().numpy().astype("<f4")
 

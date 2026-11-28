@@ -7,7 +7,8 @@ deps: torch + numpy only. Tests: pytest.
 
 ```sh
 cd trainer
-python3 -m venv --system-site-packages .venv   # reuses system torch
+# On 5090v1 the CUDA torch lives in ~/.local (user site), which a venv does not see: use plain python3.
+# Elsewhere: python3 -m venv --system-site-packages .venv
 .venv/bin/pip install torch numpy             # only if system torch missing
 .venv/bin/python -m pytest tests/
 ```
@@ -83,3 +84,8 @@ parser is a best-effort regex over the `W-D-L`/`score %` formats described in
 All jobs run `nice -n 15`; the trainer caps its CUDA memory
 (`torch.cuda.set_per_process_memory_fraction`, `--gpu-mem-gb`, default 6 GiB)
 and the eval server defaults to 4 GiB, leaving headroom for other tenants.
+
+## GPU smoke (5090, b6c64 9x9, batch 256)
+
+`python3 tests/gpu_smoke.py /tmp/gt-smoke 100000 2000`: synthetic learnable targets; policy acc 0.69 -> 0.80, value acc 0.98,
+~17k pos/s training while the GPU is shared (noisy; data-loader bound at this net size).
