@@ -20,6 +20,12 @@ cd "$ROOT"
 
 NET="${1:?usage: anchors.sh NET [GEN]}"
 GEN="${2:-}"
+# One anchor run at a time: a newer promotion supersedes an older, still-running one.
+LOCK=runs/anchors.lock
+if [ -f "$LOCK" ] && kill -0 "$(cat "$LOCK")" 2>/dev/null; then
+  old=$(cat "$LOCK"); pkill -TERM -P "$old" 2>/dev/null; kill "$old" 2>/dev/null; sleep 1
+fi
+echo $$ > "$LOCK"
 if [ -z "$GEN" ]; then
   GEN="$(basename "$NET" | sed -n 's/.*[^0-9]\([0-9][0-9]*\).*/\1/p')"
   GEN="${GEN:-0}"
@@ -57,7 +63,7 @@ run_one() {
   echo "=== anchor $label: $NET vs $bspec ($GAMES games) ==="
   nice -n 15 "$ENGINE" match --a "cpu:$NET" --b "$bspec" \
     --size "$SIZE" --games "$GAMES" --visits "$VISITS" --threads "$THREADS" \
-    --komi "$KOMI" --out "$OUTDIR/sgf_${label}" > "$log" 2>&1
+    --komi "$KOMI" --out "$OUTDIR/sgf_${label}_g${GEN:-x}" > "$log" 2>&1
   local rc=$?
   # RESULT games=G a_wins=W b_wins=L draws=D score=S elo=E ci95=C
   local res
