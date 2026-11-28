@@ -203,19 +203,34 @@ impl Evaluator for ServerEvaluator {
         use std::io::Write;
         write_u32(&mut *guard, batch as u32)?;
         write_u32(&mut *guard, n as u32)?;
-        write_f32s(&mut *guard, planes)?;
-        write_f32s(&mut *guard, globals)?;
+        // DESIGN.md protocol: n x (planes, globals) interleaved per position. Writing all planes
+        // and then all globals scrambled every batch with n > 1 (both the GPU server and the
+        // mock read interleaved records).
+        let per_p = planes.len() / batch.max(1);
+        let per_g = globals.len() / batch.max(1);
+        let mut buf = Vec::with_capacity((planes.len() + globals.len()) * 4);
+        for i in 0..batch {
+            for x in &planes[i * per_p..(i + 1) * per_p] {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+            for x in &globals[i * per_g..(i + 1) * per_g] {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        guard.write_all(&buf).map_err(|e| e.to_string())?;
         guard.flush().map_err(|e| e.to_string())?;
         let per = 2 * n2 + 3;
         let all = read_f32s(&mut *guard, batch * per)?; // one read for the whole reply
         drop(guard);
         let mut out = Vec::with_capacity(batch);
+        let fin = |x: f32, d: f32| if x.is_finite() { x } else { d };
         for r in all.chunks_exact(per) {
+            // A non-finite reply must never reach the tree (it turns whole subtrees into NaN).
             out.push(HeadOut {
-                policy_logits: r[..n2 + 1].to_vec(),
-                win: r[n2 + 1],
-                score: r[n2 + 2],
-                ownership: r[n2 + 3..].to_vec(),
+                policy_logits: r[..n2 + 1].iter().map(|&x| fin(x, 0.0)).collect(),
+                win: fin(r[n2 + 1], 0.5).clamp(0.0, 1.0),
+                score: fin(r[n2 + 2], 0.0),
+                ownership: r[n2 + 3..].iter().map(|&x| fin(x, 0.0)).collect(),
             });
         }
         Ok(out)
@@ -559,6 +574,40 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].policy_logits.len(), 26);
         assert!((out[0].win - 0.5).abs() < 1e-6);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn server_batch_equals_singles() {
+        // Regression: the client wrote all planes then all globals, the protocol (and every
+        // server) is interleaved per position. A batch must give exactly the single answers.
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!("gontrain-batch-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || serve_mock(listener, 0.0));
+        let ev = ServerEvaluator::connect(path.to_str().unwrap()).unwrap();
+        let mut boards = vec![Board::new(9, 7.5)];
+        for mv in [40u16, 30, 50] {
+            let mut b = boards.last().unwrap().clone();
+            b.play(mv).unwrap();
+            boards.push(b);
+        }
+        let (mut planes, mut globals) = (Vec::new(), Vec::new());
+        let mut singles = Vec::new();
+        for b in &boards {
+            let f = encode(b);
+            singles.push(ev.evaluate(9, &f.planes, &f.globals).unwrap().remove(0));
+            planes.extend_from_slice(&f.planes);
+            globals.extend_from_slice(&f.globals);
+        }
+        let batch = ev.evaluate(9, &planes, &globals).unwrap();
+        let _ = std::fs::remove_file(&path);
+        for (a, b) in batch.iter().zip(&singles) {
+            assert_eq!(a.policy_logits, b.policy_logits);
+            assert_eq!(a.win, b.win);
+            assert_eq!(a.ownership, b.ownership);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
