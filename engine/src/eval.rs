@@ -246,6 +246,68 @@ fn read_f32s(r: &mut impl std::io::Read, n: usize) -> Result<Vec<f32>, String> {
     Ok(out)
 }
 
+/// A stand-in for `trainer/evalserver.py` that speaks the same Unix-socket protocol and
+/// answers instantly with deterministic pseudo-random heads (a hash of each position's
+/// planes). Used by tests and by `gontrain mock-evalserver` to measure the engine side of
+/// GPU self-play / matches without a GPU. One thread per connection; runs until the
+/// listener fails. `bias` shifts every win probability (lets two mock servers differ).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn serve_mock(listener: std::os::unix::net::UnixListener, bias: f32) {
+    for conn in listener.incoming() {
+        let Ok(sock) = conn else { break };
+        std::thread::spawn(move || {
+            let _ = mock_conn(sock, bias);
+        });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mock_conn(mut sock: std::os::unix::net::UnixStream, bias: f32) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let mut body = Vec::new();
+    let mut reply = Vec::new();
+    loop {
+        let mut hdr = [0u8; 8];
+        if sock.read_exact(&mut hdr).is_err() {
+            return Ok(());
+        }
+        let npos = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+        let n = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+        if n == 0 || n > crate::MAX_BOARD {
+            return Ok(());
+        }
+        let n2 = n * n;
+        let per = (PLANES * n2 + GLOBALS) * 4;
+        body.resize(npos * per, 0);
+        sock.read_exact(&mut body)?;
+        reply.clear();
+        for i in 0..npos {
+            let rec = &body[i * per..(i + 1) * per];
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for chunk in rec.chunks_exact(4) {
+                h = (h ^ (chunk[0] as u64 | (chunk[3] as u64) << 8)).wrapping_mul(0x100_0000_01b3);
+            }
+            let mut x = h | 1;
+            let mut next = || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ((x >> 40) as f32) / ((1u64 << 24) as f32)
+            };
+            for _ in 0..(n2 + 1) {
+                reply.extend_from_slice(&(2.0 * next() - 1.0).to_le_bytes());
+            }
+            let win = (0.3 + 0.4 * next() + bias).clamp(0.0, 1.0);
+            reply.extend_from_slice(&win.to_le_bytes());
+            reply.extend_from_slice(&(4.0 * next() - 2.0).to_le_bytes());
+            for _ in 0..n2 {
+                reply.extend_from_slice(&0f32.to_le_bytes());
+            }
+        }
+        sock.write_all(&reply)?;
+    }
+}
+
 /// Merges `evaluate` calls from several search threads into larger forwards.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct Batcher {

@@ -45,6 +45,7 @@ fn dispatch() -> Result<(), String> {
         "bench-nn" => bench_nn(&rest),
         "bench-board" | "perft" => bench_board(&rest),
         "nneval" => nneval(&rest),
+        "mock-evalserver" => mock_evalserver(&rest),
         other => {
             usage();
             Err(format!("unknown subcommand '{other}'"))
@@ -68,7 +69,8 @@ gontrain {VERSION}
   bench [--net NET | --evaluator uniform] [--size N] [--visits V] [--threads T]
   bench-nn [--batch 1] [--batches 1,32] [--f 64] [--b 6] [--size 9] [--seconds 1]
   bench-board [--seconds 0.5] [--seed S]
-  perft   alias of bench-board"
+  perft   alias of bench-board
+  mock-evalserver --socket SOCK [--bias 0.0]   instant fake GPU eval server (tests, profiling)"
     );
 }
 
@@ -105,6 +107,17 @@ fn bench(argv: &[String]) -> Result<(), String> {
     println!("seconds {secs:.6}");
     println!("nps {:.1}", result.nodes as f64 / secs);
     let _ = eval.name();
+    Ok(())
+}
+
+fn mock_evalserver(argv: &[String]) -> Result<(), String> {
+    let a = Args::parse(argv)?;
+    let path = a.req("socket")?;
+    let bias = a.f32("bias", 0.0)?;
+    let _ = std::fs::remove_file(path);
+    let listener = std::os::unix::net::UnixListener::bind(path).map_err(|e| format!("bind {path}: {e}"))?;
+    eprintln!("mock evalserver listening on {path}");
+    eval::serve_mock(listener, bias);
     Ok(())
 }
 

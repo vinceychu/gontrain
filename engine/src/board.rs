@@ -117,6 +117,25 @@ impl Board {
         self.n as usize
     }
 
+    /// `*self = other.clone()` without a fresh history allocation (copy-make in the search).
+    pub fn copy_from(&mut self, other: &Board) {
+        self.n = other.n;
+        self.to_move = other.to_move;
+        self.komi = other.komi;
+        self.passes = other.passes;
+        self.moves = other.moves;
+        self.ko = other.ko;
+        self.hash = other.hash;
+        self.stones = other.stones;
+        self.head = other.head;
+        self.next = other.next;
+        self.gsize = other.gsize;
+        self.glibs = other.glibs;
+        self.history.clear();
+        self.history.extend_from_slice(&other.history);
+        self.recent = other.recent;
+    }
+
     pub fn n2(&self) -> usize {
         let n = self.n();
         n * n
@@ -498,7 +517,7 @@ impl Board {
             }
         }
 
-        let mut captured = [0usize; MAXP];
+        let mut captured = [0u16; MAXP];
         let mut nc = 0;
         for i in 0..ne {
             let hd = enemies[i];
@@ -513,7 +532,7 @@ impl Board {
                     self.stones[s] = EMPTY;
                     self.head[s] = NONE;
                     self.next[s] = NONE;
-                    captured[nc] = s;
+                    captured[nc] = s as u16;
                     nc += 1;
                     s = nxt;
                     if s == hd {
@@ -556,7 +575,7 @@ impl Board {
         let mut na = 0;
         for i in 0..nc {
             let mut nbu = [0usize; 4];
-            let ku = self.nbs(captured[i], &mut nbu);
+            let ku = self.nbs(captured[i] as usize, &mut nbu);
             for j in 0..ku {
                 if self.stones[nbu[j]] != EMPTY {
                     let h = self.head[nbu[j]];
@@ -576,7 +595,7 @@ impl Board {
         // left with one liberty. A larger group in the same shape is a snapback:
         // the recapture takes many stones and is a new position.
         if nc == 1 && self.gsize[our] == 1 && self.glibs[our] == 1 {
-            self.ko = captured[0] as u16;
+            self.ko = captured[0];
         } else {
             self.ko = NONE;
         }

@@ -3,7 +3,7 @@
 //! Plane layout is plane-major, then point `row * N + col`. Bits are packed
 //! LSB-first in that same order.
 
-use crate::board::{opposite, Board, PASS, BLACK, WHITE};
+use crate::board::{opposite, Board, EMPTY, PASS, WHITE};
 use crate::{GLOBALS, PLANES};
 
 #[derive(Clone, Debug)]
@@ -16,27 +16,53 @@ pub struct Features {
 
 pub fn encode(board: &Board) -> Features {
     let n = board.n();
+    let mut planes = vec![0f32; PLANES * board.n2()];
+    let mut globals = [0f32; GLOBALS];
+    encode_into(board, &mut planes, &mut globals);
+    Features { n, planes, globals }
+}
+
+/// Bitset over points (≤ 361 = 6 × 64 bits).
+pub type PointMask = [u64; 6];
+
+#[inline]
+pub fn mask_has(m: &PointMask, p: usize) -> bool {
+    m[p >> 6] & (1u64 << (p & 63)) != 0
+}
+
+/// [`encode`] into caller buffers (`planes.len() == PLANES * N²`, overwritten in full,
+/// `globals.len() == GLOBALS`). Returns the legal empty points for the side to move
+/// (the complement of plane 6 among empty points), so a search can expand the node
+/// without a second legality scan.
+pub fn encode_into(board: &Board, planes: &mut [f32], globals: &mut [f32]) -> PointMask {
+    let n = board.n();
     let n2 = board.n2();
-    let mut planes = vec![0f32; PLANES * n2];
+    debug_assert_eq!(planes.len(), PLANES * n2);
+    planes.fill(0.0);
+    let mut legal: PointMask = [0; 6];
     let own = board.to_move();
     let opp = opposite(own);
+    planes[..n2].fill(1.0); // plane 0: on board
     for p in 0..n2 {
-        planes[p] = 1.0; // plane 0: on board
         let s = board.stone(p);
+        if s == EMPTY {
+            if board.illegal_point(p).is_some() {
+                planes[6 * n2 + p] = 1.0;
+            } else {
+                legal[p >> 6] |= 1u64 << (p & 63);
+            }
+            continue;
+        }
         if s == own {
-            planes[1 * n2 + p] = 1.0;
+            planes[n2 + p] = 1.0;
         } else if s == opp {
             planes[2 * n2 + p] = 1.0;
         }
-        if s == BLACK || s == WHITE {
-            match board.liberty_count(p) {
-                1 => planes[3 * n2 + p] = 1.0,
-                2 => planes[4 * n2 + p] = 1.0,
-                3 => planes[5 * n2 + p] = 1.0,
-                _ => {}
-            }
-        } else if board.illegal_point(p).is_some() {
-            planes[6 * n2 + p] = 1.0;
+        match board.liberty_count(p) {
+            1 => planes[3 * n2 + p] = 1.0,
+            2 => planes[4 * n2 + p] = 1.0,
+            3 => planes[5 * n2 + p] = 1.0,
+            _ => {}
         }
     }
     for k in 0..5 {
@@ -55,17 +81,8 @@ pub fn encode(board: &Board) -> Features {
         Some(mv) if mv == PASS => 1.0,
         _ => 0.0,
     };
-    Features {
-        n,
-        planes,
-        globals: [
-            komi_stm / 15.0,
-            g1,
-            g2,
-            (n as f32 - 13.0) / 6.0,
-            1.0,
-        ],
-    }
+    globals.copy_from_slice(&[komi_stm / 15.0, g1, g2, (n as f32 - 13.0) / 6.0, 1.0]);
+    legal
 }
 
 /// Bit-pack planes, plane-major, LSB first. Length `ceil(C*N*N/8)`.
@@ -104,6 +121,22 @@ mod tests {
 
     fn assert_close(a: f32, b: f32) {
         assert!((a - b).abs() < 1e-6, "{a} != {b}");
+    }
+
+    #[test]
+    fn encode_into_mask_is_complement_of_plane6() {
+        let mut b = Board::from_grid(&[".XO.", "XO.O", ".XO.", "...."], BLACK, 7.5);
+        b.play(6).unwrap();
+        let mut planes = vec![9f32; 12 * 16];
+        let mut globals = [9f32; 5];
+        let mask = encode_into(&b, &mut planes, &mut globals);
+        let f = encode(&b);
+        assert_eq!(planes, f.planes, "buffer fully overwritten");
+        assert_eq!(globals, f.globals);
+        for p in 0..16 {
+            let legal = b.stone(p) == EMPTY && b.illegal_point(p).is_none();
+            assert_eq!(mask_has(&mask, p), legal, "point {p}");
+        }
     }
 
     #[test]
