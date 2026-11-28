@@ -1,0 +1,18 @@
+[workspace]
+members = ["engine"]
+exclude = ["trainer"]
+resolver = "2"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+# `cargo test --release` builds with the bench profile. The test harness needs
+# unwinding, and fat LTO makes the suite unnecessarily slow to compile.
+# The shipping binary (`cargo build --release`) keeps the release profile above.
+[profile.bench]
+inherits = "release"
+panic = "unwind"
+lto = false
+codegen-units = 16
