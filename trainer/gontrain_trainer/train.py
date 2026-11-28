@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import os
 import time
 from pathlib import Path
@@ -36,8 +37,10 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from .data import GTD1Dataset
+from .ema import EMA
 from .export import save_gtnn
 from .model import GoNet
+from .remap import remap_state_dict
 
 
 def _nice():
@@ -74,8 +77,12 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--wd", type=float, default=1e-4)
     ap.add_argument("--init", type=str, default=None)
+    ap.add_argument("--grow-from", type=str, default=None,
+                    help="init a (possibly larger/smaller) net from this ckpt "
+                         "via remap_state_dict; mutually exclusive with --init")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--export", type=str, default=None)
+    ap.add_argument("--export", type=str, default=None,
+                    help="GTNN path; exports the EMA weights when --ema-decay > 0")
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--print-every", type=int, default=50)
     ap.add_argument("--workers", type=int, default=4)
@@ -83,7 +90,21 @@ def main() -> None:
     ap.add_argument("--gpu-mem-gb", type=float, default=6.0)
     ap.add_argument("--own-weight", type=float, default=1.5,
                     help="ownership loss = own_weight/(N*N) * sum sq err")
+    ap.add_argument("--clip", type=float, default=5.0,
+                    help="max grad norm (0 disables)")
+    ap.add_argument("--warmup-steps", type=int, default=100,
+                    help="linear LR warmup at the start of each generation")
+    ap.add_argument("--lr-min", type=float, default=0.0,
+                    help="cosine LR floor as a fraction of --lr (0 = decay to 0)")
+    ap.add_argument("--ema-decay", type=float, default=0.999,
+                    help="EMA decay for exported weights; 0 disables")
+    ap.add_argument("--q-weight", type=float, default=0.5,
+                    help="blend weight for GTD1-v2 q_value/q_score targets "
+                         "(0 = ignore q fields, final outcome/score only)")
     args = ap.parse_args()
+
+    if args.init and args.grow_from:
+        raise SystemExit("--init and --grow-from are mutually exclusive")
 
     _nice()
     torch.manual_seed(args.seed)
@@ -114,11 +135,22 @@ def main() -> None:
 
     model = GoNet(C=args.C, G=args.G, F=args.F, B=args.B, P=args.P, V=args.V, H=args.H,
                   use_bn=True).to(device)
-    if args.init:
+    ckpt = None
+    if args.grow_from:
+        ckpt = torch.load(args.grow_from, map_location="cpu", weights_only=False)
+        sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+        new_sd = remap_state_dict(sd, model)
+        model.load_state_dict(new_sd)
+        src_cfg = ckpt.get("config", {}) if isinstance(ckpt, dict) else {}
+        print(f"grown from {args.grow_from} "
+              f"(F {src_cfg.get('F', '?')}->{args.F}, B {src_cfg.get('B', '?')}->{args.B})")
+    elif args.init:
         ckpt = torch.load(args.init, map_location="cpu", weights_only=False)
         sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
         model.load_state_dict(sd)
         print(f"initialized from {args.init}")
+
+    ema = EMA(model, args.ema_decay) if args.ema_decay > 0 else None
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd)
     if args.init and isinstance(ckpt, dict) and "optimizer" in ckpt:
@@ -134,6 +166,16 @@ def main() -> None:
     N = args.size
     nn_ = N * N
     own_w = args.own_weight / (nn_)
+
+    # per-generation LR schedule: linear warmup then cosine to --lr-min fraction
+    warmup = max(1, args.warmup_steps)
+    lr_lo = args.lr_min
+
+    def lr_at(s: int) -> float:
+        if s <= warmup:
+            return args.lr * s / warmup
+        t = min(1.0, (s - warmup) / max(1, args.steps - warmup))
+        return args.lr * (lr_lo + 0.5 * (1.0 - lr_lo) * (1.0 + math.cos(math.pi * t)))
 
     tsv = open(log_path, "w", newline="")
     writer = csv.writer(tsv, delimiter="\t")
@@ -158,10 +200,19 @@ def main() -> None:
         planes = batch["planes"].to(device, non_blocking=True)
         globs = batch["globals"].to(device, non_blocking=True)
         pol_t = batch["policy"].to(device, non_blocking=True)
-        val_t = (batch["value"].to(device) <= 0).long()  # class 0 = win
+        val_raw = batch["value"].to(device)
+        val_t_hard = (val_raw <= 0).long()  # class 0 = win
         score_t = batch["score"].to(device, non_blocking=True)
         own_t = batch["ownership"].to(device, non_blocking=True)
         w_t = batch["weight"].to(device, non_blocking=True)
+        # GTD1 v2 auxiliary targets (NaN for v1 records); check presence on CPU
+        # to avoid a GPU sync every step
+        any_qv = bool(torch.isfinite(batch["q_value"]).any())
+        any_qs = bool(torch.isfinite(batch["q_score"]).any())
+        qv_t = batch["q_value"].to(device, non_blocking=True)
+        qs_t = batch["q_score"].to(device, non_blocking=True)
+        has_qv = torch.isfinite(qv_t)
+        has_qs = torch.isfinite(qs_t)
 
         with torch.autocast(device_type=device, dtype=autocast_dtype, enabled=use_amp):
             out = model(planes, globs)
@@ -181,20 +232,42 @@ def main() -> None:
                 / m.float().sum().clamp_min(1.0)
 
         val_logits = out["value_logits"].float()
-        val_loss = F.cross_entropy(val_logits, val_t)
-        val_acc = (val_logits.argmax(1) == val_t).float().mean()
+        if args.q_weight > 0 and any_qv:
+            # blend the hard outcome with the root search value (q_value is on
+            # the same [-1,1] scale as `value`: +1 = win for the side to move)
+            win = (val_raw > 0).float()
+            q_win = (qv_t.clamp(-1.0, 1.0) + 1.0) * 0.5
+            wq = args.q_weight
+            p_win = torch.where(has_qv, (1 - wq) * win + wq * q_win, win)
+            val_t = torch.stack([p_win, 1.0 - p_win], dim=1)  # soft CE target
+            val_loss = F.cross_entropy(val_logits, val_t)
+        else:
+            val_loss = F.cross_entropy(val_logits, val_t_hard)
+        val_acc = (val_logits.argmax(1) == val_t_hard).float().mean()
 
+        if args.q_weight > 0 and any_qs:
+            score_t = torch.where(has_qs, (1 - args.q_weight) * score_t
+                                  + args.q_weight * qs_t, score_t)
         score_loss = F.smooth_l1_loss(out["score"].float() / 20.0, score_t / 20.0)
 
         own_pred = out["ownership"].float()
         own_loss = ((own_pred - own_t) ** 2).sum(-1).mean() * own_w
 
         loss = pol_loss + val_loss + score_loss + own_loss
+        if not bool(torch.isfinite(loss)):
+            raise RuntimeError(f"non-finite loss at step {step + 1}: {loss.item()}")
+
+        cur_lr = lr_at(step + 1)
+        for g in opt.param_groups:
+            g["lr"] = cur_lr
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+        if args.clip > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
         opt.step()
+        if ema is not None:
+            ema.update(model)
 
         step += 1
         seen += planes.shape[0]
@@ -225,13 +298,22 @@ def main() -> None:
                 "step": step,
                 "optimizer": opt.state_dict(),
             }
+            if ema is not None:
+                ckpt["ema"] = ema.state_dict()
             torch.save(ckpt, out_dir / "ckpt_last.pt")
 
     tsv.close()
 
     if args.export:
-        save_gtnn(args.export, model)
-        print(f"exported {args.export}")
+        if ema is not None:
+            ema_model = GoNet(C=args.C, G=args.G, F=args.F, B=args.B,
+                              P=args.P, V=args.V, H=args.H, use_bn=True)
+            ema_model.load_state_dict(ema.state_dict())
+            save_gtnn(args.export, ema_model)
+            print(f"exported {args.export} (EMA, decay {args.ema_decay})")
+        else:
+            save_gtnn(args.export, model)
+            print(f"exported {args.export}")
 
 
 if __name__ == "__main__":

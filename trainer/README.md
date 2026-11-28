@@ -29,7 +29,15 @@ cd trainer
   shuffling window over the most recent `window` positions across all
   matching `*.gtd` files (KataGo-style sliding window over the file-name
   ordering), with random 8-fold dihedral augmentation applied consistently to
-  planes, policy (PASS kept) and ownership.
+  planes, policy (PASS kept) and ownership. Reads GTD1 v1 and v2; v2 records
+  expose `q_value`/`q_score` (NaN for v1).
+- `ema` — `EMA(model, decay)`: shadow weights updated after every optimizer
+  step (all floating params + buffers, incl. BN running stats).
+- `remap` — `remap_state_dict(src_sd, dst_model)`: grow/shrink a net from a
+  checkpoint. Copied tensors keep their values; new F channels are zeroed on
+  the producer side and random on the reader side, so the grown net's outputs
+  equal the small net's at init while the new channels still get gradient;
+  new residual blocks get a zeroed conv2 (exact identity at init).
 - `train` —
   `python -m gontrain_trainer.train --data DIR --window 2000000 --size 9
    --F 64 --B 6 --batch 256 --steps S --lr 2e-3 --init prev.pt
@@ -39,8 +47,18 @@ cd trainer
   score smooth-L1 on score/20, ownership `1.5/(N*N)` × sum of squared errors
   (= 1.5/N² per point), L2 via AdamW weight decay (`--wd`, default 1e-4).
   Logs stdout + `runs/ID/log.tsv` (step, losses, policy top-1 acc, value acc,
-  pos/s). Checkpoints `runs/ID/ckpt_last.pt` (model+config+optimizer+step).
+  pos/s). Checkpoints `runs/ID/ckpt_last.pt` (model+config+optimizer+step+ema).
   Caps GPU memory via `--gpu-mem-gb` (default 6) and runs `nice(15)`.
+
+  Strength knobs: `--ema-decay` (default 0.999; the exported GTNN is the EMA
+  net, raw weights stay in `ckpt["model"]` for the next `--init`),
+  `--warmup-steps`/`--lr-min` (per-generation linear warmup + cosine schedule),
+  `--clip` (grad-norm clip, default 5.0), non-finite loss aborts loudly, and
+  `--grow-from CKPT` initialises a different F/B via `remap` (mutually
+  exclusive with `--init`; also works for shrinking, e.g. b6c64 -> b4c32).
+  GTD1 v2: `--q-weight` (default 0.5) blends each record's `q_value` into the
+  value target (soft CE; `q_value` assumed on the same [-1,1] scale as
+  `value`) and `q_score` into the score target; v1 files train unchanged.
 - `evalserver` —
   `python -m gontrain_trainer.evalserver --net nets/X.gtnn
    --socket /tmp/gontrain.sock --max-batch 512 --gpu-mem-gb 4`
@@ -67,13 +85,24 @@ Each generation:
    new GTD1 records exist under `data/`.
 3. train from the newest `runs/gen*/ckpt_last.pt` on the sliding window →
    candidate `nets/cand_<k>.gtnn` (+ `runs/gen<k>/`).
-4. gate: `$ENGINE match --a cpu:cand_<k> --b cpu:best --games 400
-   --visits 200`; W/D/L parsed from the match log → score % and Elo ± 95% CI
+4. gate: `$ENGINE match --a server:$CAND_SOCK --b server:$SOCKET --games 400
+   --visits 200` when the engine accepts `server:` match specs (GATE_GPU=auto;
+   falls back to `cpu:` gating on a startup failure, GATE_GPU=0 forces cpu,
+   =1 forces gpu); W/D/L parsed from the match log → score % and Elo ± 95% CI
    via `scripts/elo.py`. Promote at ≥ `PROMOTE`% (default 55) →
    `nets/net<k>.gtnn` + `nets/best.gtnn` (evalserver hot-reloads on mtime),
    append `elo.tsv` (gen, net, games, score, elo_vs_prev, cumulative_elo,
    elo_ci95, date, promoted; cumulative anchored at net0 = 0).
-5. repeat. `scripts/plot_elo.py` → `elo.png` when matplotlib is installed.
+5. on promotion, in the background: `scripts/anchors.sh` (200 games vs GNU Go
+   3.8 L10 and vs KataGo b6c96 at fixed visits → `anchors.tsv`, then
+   `scripts/elo_report.py` → `docs/ELO.md` + `elo.png`) and
+   `scripts/browser_net.sh` (shrinks the promoted ckpt to b4c32, trains fewer
+   steps on the same window → `web/nets/gontrain-b4c32.gtnn`, then 100 games
+   vs the main net recorded in `anchors.tsv`). Disable with ANCHORS=0 /
+   BROWSER_NET=0.
+6. `GROW_AT_GEN="10:10:128,30:15:192"` grows F/B at those generations via
+   `--grow-from` (b6c64 → b10c128 → b15c192 without restarting).
+7. repeat. `scripts/plot_elo.py` → `elo.png` when matplotlib is installed.
 
 Tunables are env vars (see the header of `scripts/loop.sh`). The match-output
 parser is a best-effort regex over the `W-D-L`/`score %` formats described in

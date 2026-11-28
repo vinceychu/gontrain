@@ -11,6 +11,13 @@ GTD1 file layout (all little-endian):
     ownership  i8  x N*N             +1 own, -1 opp, 0 dame/seki
     weight     f32                   policy-loss weight
 
+GTD1 v2 appends two f32 fields to each record (after `weight`):
+    q_value    f32   root search value for the side to move (same [-1,1] scale
+                     as `value`: +1 = certain win); NaN-safe, ignored if absent
+    q_score    f32   root search score estimate in points (same units as `score`)
+The trainer blends them into the value/score targets when present
+(--q-weight); v1 files yield NaN and train exactly as before.
+
 The dataset exposes a sliding window over the most recent `window` positions
 across all matching *.gtd files in a directory (files ordered by name; the
 window is the suffix of the concatenation, KataGo-style).
@@ -34,9 +41,9 @@ def planes_nbytes(C: int, N: int) -> int:
     return (C * N * N + 7) // 8
 
 
-def record_dtype(N: int, C: int = 12, G: int = 5) -> np.dtype:
+def record_dtype(N: int, C: int = 12, G: int = 5, version: int = 1) -> np.dtype:
     nn = N * N
-    return np.dtype([
+    fields = [
         ("planes", "u1", (planes_nbytes(C, N),)),
         ("globals", "<f4", (G,)),
         ("policy", "<f4", (nn + 1,)),
@@ -44,11 +51,14 @@ def record_dtype(N: int, C: int = 12, G: int = 5) -> np.dtype:
         ("score", "<f4"),
         ("ownership", "i1", (nn,)),
         ("weight", "<f4"),
-    ])
+    ]
+    if version >= 2:
+        fields += [("q_value", "<f4"), ("q_score", "<f4")]
+    return np.dtype(fields)
 
 
-def record_size(N: int, C: int = 12, G: int = 5) -> int:
-    return record_dtype(N, C, G).itemsize
+def record_size(N: int, C: int = 12, G: int = 5, version: int = 1) -> int:
+    return record_dtype(N, C, G, version).itemsize
 
 
 HEADER_SIZE = 4 + 4 * 4  # magic + version,N,C,G
@@ -71,16 +81,18 @@ def pack_planes(planes: np.ndarray) -> np.ndarray:
 class GTD1Writer:
     """Writes GTD1 files (used by tests and synthetic-data generation)."""
 
-    def __init__(self, path: str | Path, N: int, C: int = 12, G: int = 5):
+    def __init__(self, path: str | Path, N: int, C: int = 12, G: int = 5,
+                 version: int = 1):
         self.path = Path(path)
-        self.N, self.C, self.G = N, C, G
-        self.dt = record_dtype(N, C, G)
+        self.N, self.C, self.G, self.version = N, C, G, version
+        self.dt = record_dtype(N, C, G, version)
         self.f = open(self.path, "wb")
         self.f.write(GTD1_MAGIC)
-        self.f.write(struct.pack("<4I", GTD1_VERSION, N, C, G))
+        self.f.write(struct.pack("<4I", version, N, C, G))
         self.n = 0
 
-    def write(self, planes, globals_, policy, value, score, ownership, weight) -> None:
+    def write(self, planes, globals_, policy, value, score, ownership, weight,
+              q_value=None, q_score=None) -> None:
         N, C, G = self.N, self.C, self.G
         rec = np.zeros((), dtype=self.dt)
         rec["planes"] = pack_planes(np.asarray(planes, dtype=np.float32))
@@ -90,6 +102,9 @@ class GTD1Writer:
         rec["score"] = np.float32(score)
         rec["ownership"] = np.asarray(ownership, dtype=np.int8)
         rec["weight"] = np.float32(weight)
+        if self.version >= 2:
+            rec["q_value"] = np.float32(value if q_value is None else q_value)
+            rec["q_score"] = np.float32(score if q_score is None else q_score)
         rec.tofile(self.f)
         self.n += 1
 
@@ -113,7 +128,9 @@ class GTD1File:
         if head[:4] != GTD1_MAGIC:
             raise ValueError(f"{self.path}: bad magic")
         self.version, self.N, self.C, self.G = struct.unpack("<4I", head[4:20])
-        self.dt = record_dtype(self.N, self.C, self.G)
+        if self.version > 2:
+            raise ValueError(f"{self.path}: unsupported GTD1 version {self.version}")
+        self.dt = record_dtype(self.N, self.C, self.G, self.version)
         size = self.path.stat().st_size
         self.n_records = max(0, (size - HEADER_SIZE) // self.dt.itemsize)
         self._mm = np.memmap(self.path, dtype=self.dt, mode="r",
@@ -200,6 +217,10 @@ class GTD1Dataset(Dataset):
         value = float(rec["value"])
         score = float(rec["score"])
         weight = float(rec["weight"])
+        # v2 records carry root search targets; v1 -> NaN (train.py falls back)
+        has_q = "q_value" in rec.dtype.names
+        q_value = float(rec["q_value"]) if has_q else float("nan")
+        q_score = float(rec["q_score"]) if has_q else float("nan")
 
         if self.augment:
             rng = np.random.default_rng()  # fresh transform every time a row is drawn
@@ -217,6 +238,8 @@ class GTD1Dataset(Dataset):
             "score": torch.tensor(score, dtype=torch.float32),
             "ownership": torch.from_numpy(ownership),
             "weight": torch.tensor(weight, dtype=torch.float32),
+            "q_value": torch.tensor(q_value, dtype=torch.float32),
+            "q_score": torch.tensor(q_score, dtype=torch.float32),
         }
 
 

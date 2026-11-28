@@ -16,6 +16,15 @@
 #   EVAL_GEN0         "uniform" to selfplay gen0 without a net (default: bootstrap
 #                     a random-init nets/best.gtnn via export --random)
 #   SELFPLAY_GAMES    games per selfplay chunk (default 400)
+#   GROW_AT_GEN       net growth schedule "gen:B:F,..." (e.g. "10:10:128,30:15:192"
+#                     = at gen 10 grow to b10c128, at gen 30 to b15c192);
+#                     the trainer grows via --grow-from
+#   GATE_GPU          auto|1|0: gate on the GPU via two eval servers when the
+#                     engine's `match` accepts server: specs (default auto)
+#   ANCHORS           1|0: run scripts/anchors.sh in the background after each
+#                     promotion (default 1)
+#   BROWSER_NET       1|0: train/export the b4c32 WASM net after each promotion
+#                     (default 1); BROWSER_STEPS (1000), BROWSER_GAMES (100)
 #
 # State lives in runs/loop_state.json; nets/ and data/ hold artifacts.
 set -euo pipefail
@@ -39,7 +48,12 @@ PROMOTE="${PROMOTE:-55}"
 MAX_GEN="${MAX_GEN:-1000000}"
 EVAL_GEN0="${EVAL_GEN0:-net}"
 SELFPLAY_GAMES="${SELFPLAY_GAMES:-400}"
+GROW_AT_GEN="${GROW_AT_GEN:-}"
+GATE_GPU="${GATE_GPU:-auto}"
+ANCHORS="${ANCHORS:-1}"
+BROWSER_NET="${BROWSER_NET:-1}"
 SOCKET="${SOCKET:-/tmp/gontrain-loop.sock}"  # fixed path: a restarted loop reuses/reaps the same server
+CAND_SOCKET="${SOCKET}.cand"                 # eval server for the gate candidate
 EVAL_MEM_GB="${EVAL_MEM_GB:-4}"
 TRAIN_MEM_GB="${TRAIN_MEM_GB:-6}"
 
@@ -158,6 +172,49 @@ latest_ckpt() { # newest runs/gen*/ckpt_last.pt or ""
   ls -t runs/gen*/ckpt_last.pt 2>/dev/null | head -1 || true
 }
 
+# GROW_AT_GEN="gen:B:F,..." -> for GEN print "F B is_threshold_gen" (empty if
+# no schedule entry applies yet). The largest threshold <= GEN wins, so the
+# grown size persists until the next threshold.
+grow_cfg() {
+  [ -n "$GROW_AT_GEN" ] || return 0
+  $PY - "$1" "$GROW_AT_GEN" <<'EOF'
+import sys
+gen = int(sys.argv[1])
+best = None
+for part in sys.argv[2].split(","):
+    part = part.strip()
+    if not part or ":" not in part:
+        continue
+    g, b, f = part.split(":")[:3]   # gen:B:F  (b10c128 = 10 blocks, 128 ch)
+    g = int(g)
+    if g <= gen and (best is None or g > best[0]):
+        best = (g, int(b), int(f))
+if best:
+    print(best[2], best[1], 1 if best[0] == gen else 0)  # "F B flag"
+EOF
+}
+
+# --- candidate eval server for GPU gating ------------------------------------
+CAND_PID_FILE=runs/cand_evalserver.pid
+
+ensure_cand_server() { # NET -> 0 if a server for it is listening on CAND_SOCKET
+  if [ -f "$CAND_PID_FILE" ] && kill -0 "$(cat "$CAND_PID_FILE")" 2>/dev/null \
+     && [ -S "$CAND_SOCKET" ]; then
+    return 0
+  fi
+  rm -f "$CAND_SOCKET"
+  $PY -m gontrain_trainer.evalserver --net "$1" --socket "$CAND_SOCKET" \
+      --max-batch 512 --gpu-mem-gb "$EVAL_MEM_GB" \
+      > runs/cand_evalserver.log 2>&1 &
+  echo $! > "$CAND_PID_FILE"
+  for _ in $(seq 1 600); do
+    [ -S "$CAND_SOCKET" ] && grep -q "listening" runs/cand_evalserver.log 2>/dev/null && return 0
+    sleep 0.1
+  done
+  echo "cand evalserver did not start; see runs/cand_evalserver.log" >&2
+  return 1
+}
+
 parse_match() { # match_log -> "W D L" on stdout (best-effort)
   $PY - "$1" <<'EOF'
 import re,sys
@@ -188,7 +245,8 @@ EOF
 }
 
 stop_evalserver() { [ -f "$EVAL_PID_FILE" ] && kill "$(cat "$EVAL_PID_FILE")" 2>/dev/null; rm -f "$EVAL_PID_FILE" "$SOCKET"; }
-trap stop_evalserver EXIT  # never leave a 4 GiB eval server on the shared 5090
+stop_cand_server() { [ -f "$CAND_PID_FILE" ] && kill "$(cat "$CAND_PID_FILE")" 2>/dev/null; rm -f "$CAND_PID_FILE" "$CAND_SOCKET"; }
+trap 'stop_evalserver; stop_cand_server' EXIT  # never leave eval servers on the shared 5090
 say "loop start (engine=$ENGINE size=$SIZE)"
 
 # resume: gen = last completed+1
@@ -197,6 +255,14 @@ BEST_ELO="$(state_get best_elo)"; BEST_ELO="${BEST_ELO:-0}"
 
 while [ "$GEN" -le "$MAX_GEN" ]; do
   say "generation $GEN"
+  # net growth schedule: GROW_AT_GEN="gen:B:F,..." may change F/B from here on
+  GROW_THIS_GEN=0
+  GROW_INFO="$(grow_cfg "$GEN")"
+  if [ -n "$GROW_INFO" ]; then
+    # shellcheck disable=SC2086
+    read -r F B GROW_THIS_GEN <<<"$GROW_INFO"
+    [ "$GROW_THIS_GEN" = "1" ] && say "net size now F=$F B=$B (b${B}c${F})"
+  fi
   # not via $(...): the server must start in this shell (pid file, EXIT trap) and its log must not end up in EV
   if ensure_evalserver >&2; then EV="server:$SOCKET"; else EV="uniform"; fi
   RUNID="loop${GEN}_$(date +%s)"
@@ -222,7 +288,13 @@ while [ "$GEN" -le "$MAX_GEN" ]; do
   PREV="$(latest_ckpt)"
   mkdir -p "runs/gen$GEN"
   INIT_ARG=()
-  [ -n "$PREV" ] && INIT_ARG=(--init "$PREV")
+  if [ -n "$PREV" ]; then
+    if [ "$GROW_THIS_GEN" = "1" ]; then
+      INIT_ARG=(--grow-from "$PREV")   # remap smaller ckpt into bigger net
+    else
+      INIT_ARG=(--init "$PREV")
+    fi
+  fi
   say "training gen$GEN (init=${PREV:-random})"
   $PY -m gontrain_trainer.train --data data --window "$TRAIN_WINDOW" \
     --size "$SIZE" --F "$F" --B "$B" --batch "$BATCH" --steps "$TRAIN_STEPS" \
@@ -239,10 +311,35 @@ while [ "$GEN" -le "$MAX_GEN" ]; do
     echo "no incumbent net; promoting cand_$GEN unconditionally" | tee "$MATCH_LOG"
     SCORE=100; W=1; D=0; L=0; ELO_VS=0; CI=0
   else
-    nice -n 15 "$ENGINE" match --a "cpu:nets/cand_${GEN}.gtnn" \
-      --b "cpu:nets/best.gtnn" --size "$SIZE" --games "$GATE_GAMES" \
-      --visits "$GATE_VISITS" --threads "$THREADS" \
-      > "$MATCH_LOG" 2>&1 || true
+    # GPU gating: if the engine's `match` accepts server: specs (it does via
+    # eval::open_evaluator), run both nets on the GPU — one eval server for
+    # best.gtnn (SOCKET, already up for selfplay) and one for the candidate.
+    # GATE_GPU=0 forces cpu, =1 forces gpu (no fallback), auto tries gpu then
+    # falls back to cpu only on a startup/spec failure.
+    MATCH_LOG="runs/gen$GEN/match.txt"
+    ran_gpu=0
+    if [ "$GATE_GPU" != "0" ] && ensure_cand_server "nets/cand_${GEN}.gtnn"; then
+      nice -n 15 "$ENGINE" match --a "server:$CAND_SOCKET" --b "server:$SOCKET" \
+        --size "$SIZE" --games "$GATE_GAMES" --visits "$GATE_VISITS" \
+        --threads "$THREADS" > "$MATCH_LOG" 2>&1 || true
+      if grep -q '^RESULT' "$MATCH_LOG"; then
+        ran_gpu=1
+        echo "gate ran on GPU (server:$CAND_SOCKET vs server:$SOCKET)"
+      elif [ "$GATE_GPU" = "auto" ] && ! grep -q '^game ' "$MATCH_LOG" \
+           && grep -q '^error:' "$MATCH_LOG"; then
+        # failed before game 1 -> spec/connect problem, not a real result
+        echo "server: gating unavailable ($ENGINE match rejected server: specs); falling back to cpu" >&2
+        rm -f "$MATCH_LOG"
+      fi
+      # otherwise keep the log: a mid-match failure must not silently rerun
+    fi
+    if [ "$ran_gpu" = 0 ] && [ "$GATE_GPU" != "1" ]; then
+      nice -n 15 "$ENGINE" match --a "cpu:nets/cand_${GEN}.gtnn" \
+        --b "cpu:nets/best.gtnn" --size "$SIZE" --games "$GATE_GAMES" \
+        --visits "$GATE_VISITS" --threads "$THREADS" \
+        > "$MATCH_LOG" 2>&1 || true
+    fi
+    stop_cand_server  # gate over; free the GPU memory for selfplay/training
     PARSED="$(parse_match "$MATCH_LOG")"
     case "$PARSED" in
       PARSE_FAIL)
@@ -271,6 +368,22 @@ while [ "$GEN" -le "$MAX_GEN" ]; do
     NEW_ELO=$(awk "BEGIN{printf \"%.1f\", $BEST_ELO + ${ELO_VS:-0}}")
     BEST_ELO="$NEW_ELO"
     say "PROMOTED gen$GEN -> nets/net${GEN}.gtnn (cum elo $BEST_ELO)"
+
+    # post-promotion strength work, all in the background so self-play never stalls
+    if [ "$ANCHORS" = "1" ]; then
+      nohup env GONTRAIN_BIN="$ENGINE" ANCHOR_THREADS="${ANCHOR_THREADS:-4}" \
+        nice -n 15 bash scripts/anchors.sh "nets/net${GEN}.gtnn" "$GEN" \
+        >> "runs/anchors_g${GEN}.log" 2>&1 &
+      echo "anchors for net$GEN started (pid $!)"
+    fi
+    if [ "$BROWSER_NET" = "1" ]; then
+      nohup env GONTRAIN_BIN="$ENGINE" SIZE="$SIZE" TRAIN_WINDOW="$TRAIN_WINDOW" \
+        BATCH="$BATCH" BROWSER_STEPS="${BROWSER_STEPS:-1000}" \
+        BROWSER_GAMES="${BROWSER_GAMES:-100}" BROWSER_THREADS="${BROWSER_THREADS:-4}" \
+        nice -n 15 bash scripts/browser_net.sh "$GEN" \
+        >> "runs/browser_g${GEN}.log" 2>&1 &
+      echo "browser net for gen$GEN started (pid $!)"
+    fi
   else
     say "gen$GEN not promoted (score $SCORE% < $PROMOTE%)"
   fi
