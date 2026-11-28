@@ -246,6 +246,9 @@ def main() -> None:
         P = cfg.get("P", args.P); V = cfg.get("V", args.V); H = cfg.get("H", args.H)
         model = GoNet(F=F, B=B, P=P, V=V, H=H, use_bn=True)
         sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+        if isinstance(ckpt, dict) and "ema" in ckpt:
+            sd = ckpt["ema"]  # checkpoints store EMA weights alongside raw
+            print("exporting EMA weights from checkpoint")
         model.load_state_dict(sd)
     elif args.random:
         model = GoNet(C=12, G=5, F=args.F, B=args.B, P=args.P, V=args.V, H=args.H,
