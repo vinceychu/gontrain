@@ -149,19 +149,28 @@ pub fn open_evaluator(spec: &str, threads: usize) -> Result<Arc<dyn Evaluator>, 
 
 #[cfg(not(target_arch = "wasm32"))]
 pub struct ServerEvaluator {
-    stream: std::sync::Mutex<std::os::unix::net::UnixStream>,
+    // A small pool of connections so several batches can be in flight at once; the server
+    // merges them into large GPU batches. One locked stream serialised every round trip.
+    streams: Vec<std::sync::Mutex<std::os::unix::net::UnixStream>>,
+    next: std::sync::atomic::AtomicUsize,
     name: String,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ServerEvaluator {
     pub fn connect(path: &str) -> Result<Self, String> {
-        let stream = std::os::unix::net::UnixStream::connect(path)
-            .map_err(|e| format!("connect {path}: {e}"))?;
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(120)));
-        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+        let pool = std::env::var("GONTRAIN_SERVER_CONNS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).clamp(1, 64);
+        let mut streams = Vec::with_capacity(pool);
+        for _ in 0..pool {
+            let stream = std::os::unix::net::UnixStream::connect(path)
+                .map_err(|e| format!("connect {path}: {e}"))?;
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(120)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+            streams.push(std::sync::Mutex::new(stream));
+        }
         Ok(Self {
-            stream: std::sync::Mutex::new(stream),
+            streams,
+            next: std::sync::atomic::AtomicUsize::new(0),
             name: format!("server:{path}"),
         })
     }
@@ -172,22 +181,35 @@ impl Evaluator for ServerEvaluator {
     fn evaluate(&self, n: usize, planes: &[f32], globals: &[f32]) -> Result<Vec<HeadOut>, String> {
         let batch = batch_len(n, planes, globals)?;
         let n2 = n * n;
-        let mut guard = self.stream.lock().map_err(|_| "eval server lock".to_string())?;
-        use std::io::{Read, Write};
+        // Take a free connection if there is one, else wait on the round-robin pick.
+        let k = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut guard = None;
+        for i in 0..self.streams.len() {
+            if let Ok(g) = self.streams[(k + i) % self.streams.len()].try_lock() {
+                guard = Some(g);
+                break;
+            }
+        }
+        let mut guard = match guard {
+            Some(g) => g,
+            None => self.streams[k % self.streams.len()].lock().map_err(|_| "eval server lock".to_string())?,
+        };
+        use std::io::Write;
         write_u32(&mut *guard, batch as u32)?;
         write_u32(&mut *guard, n as u32)?;
         write_f32s(&mut *guard, planes)?;
         write_f32s(&mut *guard, globals)?;
         guard.flush().map_err(|e| e.to_string())?;
+        let per = 2 * n2 + 3;
+        let all = read_f32s(&mut *guard, batch * per)?; // one read for the whole reply
+        drop(guard);
         let mut out = Vec::with_capacity(batch);
-        for _ in 0..batch {
-            let logits = read_f32s(&mut *guard, n2 + 1)?;
-            let tail = read_f32s(&mut *guard, 2 + n2)?;
+        for r in all.chunks_exact(per) {
             out.push(HeadOut {
-                policy_logits: logits,
-                win: tail[0],
-                score: tail[1],
-                ownership: tail[2..].to_vec(),
+                policy_logits: r[..n2 + 1].to_vec(),
+                win: r[n2 + 1],
+                score: r[n2 + 2],
+                ownership: r[n2 + 3..].to_vec(),
             });
         }
         Ok(out)

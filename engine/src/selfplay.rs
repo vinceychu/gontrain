@@ -116,7 +116,8 @@ pub fn run(cfg: &Config) -> Result<Report, String> {
     // the parallelism; nesting more threads here would blow the cap of 8.
     let inner = eval::open_evaluator(&cfg.evaluator, 1)?;
     let eval: Arc<dyn Evaluator> = if parallel > 1 {
-        Arc::new(Batcher::new(inner, parallel, if gpu { parallel.min(512) } else { 32 }))
+        // GPU: several smaller batches in flight (the server re-merges them) beat one big serial one.
+        Arc::new(Batcher::new(inner, parallel, if gpu { (parallel / 4).clamp(8, 128) } else { 32 }))
     } else {
         inner
     };
