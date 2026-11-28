@@ -132,12 +132,13 @@ ensure_evalserver() {
     return 0
   fi
   say "starting evalserver on $SOCKET"
+  rm -f "$SOCKET"  # a stale socket file from a killed server would look "up" before the new one listens
   $PY -m gontrain_trainer.evalserver --net nets/best.gtnn --socket "$SOCKET" \
       --max-batch 512 --gpu-mem-gb "$EVAL_MEM_GB" \
       > "runs/evalserver.log" 2>&1 &
   echo $! > "$EVAL_PID_FILE"
-  for _ in $(seq 1 100); do
-    [ -S "$SOCKET" ] && return 0
+  for _ in $(seq 1 600); do  # CUDA init can take several seconds
+    [ -S "$SOCKET" ] && grep -q "listening" runs/evalserver.log 2>/dev/null && return 0
     sleep 0.1
   done
   echo "evalserver did not start; see runs/evalserver.log" >&2
