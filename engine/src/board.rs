@@ -150,6 +150,24 @@ impl Board {
         self.hash
     }
 
+    /// Identity of the rules state, including side to move and superko history.
+    /// Stone [`Self::hash`] alone collides on a pass.
+    pub fn position_key(&self) -> u64 {
+        let mut h = self
+            .hash
+            ^ ((self.to_move as u64) << 56)
+            ^ ((self.moves as u64) << 40)
+            ^ ((self.ko as u64) << 24)
+            ^ ((self.passes as u64) << 16)
+            ^ (self.history.len() as u64).wrapping_mul(0x1000_0000_01B3);
+        for (i, x) in self.history.iter().enumerate() {
+            h ^= x
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .rotate_left((i as u32) & 63);
+        }
+        h
+    }
+
     pub fn stone(&self, p: usize) -> u8 {
         self.stones[p]
     }

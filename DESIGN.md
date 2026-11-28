@@ -59,7 +59,7 @@ All outputs are from the side to move's perspective too.
 
 Notation: F filters, B blocks, conv3 = 3×3 conv with zero padding, conv1 = 1×1 conv. BatchNorm exists only in training;
 export folds it into the preceding conv's weight and bias, so inference is conv + bias only. `gpool(x)` over on-board points
-= concat(mean over board, max over board) per channel (2·ch values).
+= concat(the per-channel means, then the per-channel maxes), masked by input plane 0 (2·ch values, means first).
 
 ```
 trunk  = conv3(C→F)(planes) + linear_g(G→F)(globals) broadcast per channel
@@ -124,8 +124,8 @@ One file per (self-play run, board size); written in chunks named `sp_<run>_<N>_
 
 ## GPU eval server protocol (`trainer/evalserver.py`, Unix socket)
 
-Request: `u32 n, u32 N`, then n × (`f32 C*N*N planes`, `f32 G globals`).
-Reply: n × (`f32 N*N+1 policy logits`, `f32 win_prob`, `f32 score_lead`, `f32 N*N ownership`).
+Request (little-endian): `u32 n, u32 N`, then n × (`f32 C*N*N planes`, `f32 G globals`).
+Reply (little-endian): n × (`f32 N*N+1 policy logits`, `f32 win_prob`, `f32 score_lead`, `f32 N*N ownership`).
 The server batches across connections, runs fp16 on CUDA, and caps its GPU memory (default 4 GiB) — the 5090 is shared.
 
 ## Interfaces

@@ -4,6 +4,7 @@
 pub mod board;
 pub mod coord;
 pub mod features;
+pub mod nn;
 pub mod rng;
 
 pub const VERSION: &str = "0.1.0";
