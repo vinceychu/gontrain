@@ -195,7 +195,8 @@ BEST_ELO="$(state_get best_elo)"; BEST_ELO="${BEST_ELO:-0}"
 
 while [ "$GEN" -le "$MAX_GEN" ]; do
   say "generation $GEN"
-  EV="$(evaluator_arg)"
+  # not via $(...): the server must start in this shell (pid file, EXIT trap) and its log must not end up in EV
+  if ensure_evalserver >&2; then EV="server:$SOCKET"; else EV="uniform"; fi
   RUNID="loop${GEN}_$(date +%s)"
   SCORE=0; W=0; D=0; L=0; ELO_VS=0; CI=0; PROMOTED=0
 
