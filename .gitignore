@@ -13,3 +13,5 @@ dist/
 /matches/
 *.gtnn
 DELEGATE_REPORT.md
+/elo.png
+*.pyc
