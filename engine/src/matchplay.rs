@@ -440,12 +440,20 @@ fn play_one(
     let mut board = Board::new(size, komi);
     let mut moves = Vec::new();
     let mut resigned: Option<u8> = None;
+    let mut forfeit = false;
     while !board.game_over() {
         let black_turn = board.to_move() == BLACK;
         let (seat, other): (&mut Seat, &mut Seat) = if black_turn == a_black { (a, b) } else { (b, a) };
         let opening = board.moves_played() < 2;
         let color = board.to_move();
         match seat.choose(&board, opening, visits, threads, rng)? {
+            Choice::Move(mv) if !board.is_legal(mv) => {
+                // an engine playing an illegal move (e.g. a different ko rule) forfeits the game
+                eprintln!("forfeit: {} played illegal move {}", if color == BLACK { "B" } else { "W" }, to_gtp(size, mv));
+                resigned = Some(color);
+                forfeit = true;
+                break;
+            }
             Choice::Move(mv) => {
                 other.note(color, size, mv)?;
                 board.play(mv).map_err(|e| {
@@ -465,7 +473,13 @@ fn play_one(
     }
     let (result_text, winner, margin_a) = if let Some(color) = resigned {
         let black_wins = color != BLACK;
-        let text = if black_wins { "B+R" } else { "W+R" }.to_string();
+        let text = match (black_wins, forfeit) {
+            (true, false) => "B+R",
+            (false, false) => "W+R",
+            (true, true) => "B+F",
+            (false, true) => "W+F",
+        }
+        .to_string();
         let winner = winner_of(a_black, black_wins, false);
         (text, winner, None)
     } else {

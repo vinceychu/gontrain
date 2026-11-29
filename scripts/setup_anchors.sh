@@ -16,7 +16,7 @@ cat > anchor.sh <<'EOS'
 # KataGo anchor: b6c96, CPU, 1 thread, fixed visits ($VISITS, default 100), Chinese rules, never resigns. Niced.
 D=$(cd "$(dirname "$0")" && pwd)
 exec nice -n 15 "$D/katago" gtp -model "$D/b6c96.txt.gz" -config "$D/default_gtp.cfg" \
-  -override-config "logDir=/tmp/katago-anchor-logs,rules=chinese,maxVisits=${VISITS:-100},numSearchThreads=1,ponderingEnabled=false,allowResignation=false"
+  -override-config "logDir=/tmp/katago-anchor-logs,rules=koPOSITIONALscoreAREAtaxNONEsui0button0,maxVisits=${VISITS:-100},numSearchThreads=1,ponderingEnabled=false,allowResignation=false"
 EOS
 chmod +x anchor.sh
 echo "GNU Go: gnugo --mode gtp --level 10 --chinese-rules"
