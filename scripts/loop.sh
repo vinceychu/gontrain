@@ -296,6 +296,7 @@ while [ "$GEN" -le "$MAX_GEN" ]; do
     fi
   fi
   $PY -m gontrain_trainer.prune data data_old $((TRAIN_WINDOW * 2)) || true
+  rm -f data_old/*.gtd   # beyond 2x window: never trained on again
   ls -t runs/gen*/ckpt_last.pt 2>/dev/null | tail -n +6 | xargs -r rm -f   # keep newest 5 resume ckpts
   say "training gen$GEN (init=${PREV:-random})"
   $PY -m gontrain_trainer.train --data data --window "$TRAIN_WINDOW" \
