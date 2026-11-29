@@ -371,10 +371,21 @@ while [ "$GEN" -le "$MAX_GEN" ]; do
 
     # post-promotion strength work, all in the background so self-play never stalls
     if [ "$ANCHORS" = "1" ]; then
-      nohup env GONTRAIN_BIN="$ENGINE" ANCHOR_THREADS="${ANCHOR_THREADS:-4}" \
-        nice -n 15 bash scripts/anchors.sh "nets/net${GEN}.gtnn" "$GEN" \
-        >> "runs/anchors_g${GEN}.log" 2>&1 &
-      echo "anchors for net$GEN started (pid $!)"
+      # Own systemd unit when available: anchor runs take hours and must survive a loop
+      # restart/crash (inside the loop's cgroup they died with it).
+      if command -v systemd-run >/dev/null && systemctl --user is-system-running >/dev/null 2>&1 \
+         || systemctl --user show-environment >/dev/null 2>&1; then
+        cp "nets/net${GEN}.gtnn" "runs/anchor_net${GEN}.gtnn"
+        systemd-run --user --collect --unit "gontrain-anchors-g${GEN}" -p Nice=15 -p MemoryMax=4G \
+          --working-directory="$ROOT" -E GONTRAIN_BIN="$ENGINE" -E ANCHOR_THREADS="${ANCHOR_THREADS:-4}" \
+          bash -c "exec bash scripts/anchors.sh runs/anchor_net${GEN}.gtnn ${GEN} >> runs/anchors_g${GEN}.log 2>&1" \
+          && echo "anchors for net$GEN started (unit gontrain-anchors-g${GEN})"
+      else
+        nohup env GONTRAIN_BIN="$ENGINE" ANCHOR_THREADS="${ANCHOR_THREADS:-4}" \
+          nice -n 15 bash scripts/anchors.sh "nets/net${GEN}.gtnn" "$GEN" \
+          >> "runs/anchors_g${GEN}.log" 2>&1 &
+        echo "anchors for net$GEN started (pid $!)"
+      fi
     fi
     if [ "$BROWSER_NET" = "1" ]; then
       nohup env GONTRAIN_BIN="$ENGINE" SIZE="$SIZE" TRAIN_WINDOW="$TRAIN_WINDOW" \

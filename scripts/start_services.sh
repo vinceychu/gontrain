@@ -10,7 +10,7 @@ what=${1:-all}
 common=(--working-directory="$PWD" -E HOME="$HOME" -E PATH="$PATH")
 if [ "$what" = loop ] || [ "$what" = all ]; then
   systemctl --user reset-failed gontrain-loop 2>/dev/null || true
-  systemd-run --user --unit=gontrain-loop -p Nice=15 -p MemoryHigh=12G -p MemoryMax=14G -p CPUQuota=1200% \
+  systemd-run --user --unit=gontrain-loop -p Nice=15 -p MemoryHigh=20G -p MemoryMax=24G -p MemorySwapMax=2G -p CPUQuota=1200% \
     "${common[@]}" -E GONTRAIN_BIN="$PWD/target/release/gontrain" \
     -E SIZE="${SIZE:-9}" -E THREADS="${THREADS:-8}" -E PARALLEL_GAMES="${PARALLEL_GAMES:-256}" \
     -E TARGET_POSITIONS="${TARGET_POSITIONS:-150000}" -E FULL_VISITS="${FULL_VISITS:-400}" \
