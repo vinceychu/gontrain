@@ -295,6 +295,7 @@ while [ "$GEN" -le "$MAX_GEN" ]; do
       INIT_ARG=(--init "$PREV")
     fi
   fi
+  $PY -m gontrain_trainer.prune data data_old $((TRAIN_WINDOW * 2)) || true
   say "training gen$GEN (init=${PREV:-random})"
   $PY -m gontrain_trainer.train --data data --window "$TRAIN_WINDOW" \
     --size "$SIZE" --F "$F" --B "$B" --batch "$BATCH" --steps "$TRAIN_STEPS" \

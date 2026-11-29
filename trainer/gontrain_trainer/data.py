@@ -133,8 +133,14 @@ class GTD1File:
         self.dt = record_dtype(self.N, self.C, self.G, self.version)
         size = self.path.stat().st_size
         self.n_records = max(0, (size - HEADER_SIZE) // self.dt.itemsize)
-        self._mm = np.memmap(self.path, dtype=self.dt, mode="r",
-                             offset=HEADER_SIZE, shape=(self.n_records,))
+        self._mm_cache = None  # opened lazily: only files inside the window hold an fd
+
+    @property
+    def _mm(self):
+        if self._mm_cache is None:
+            self._mm_cache = np.memmap(self.path, dtype=self.dt, mode="r",
+                                       offset=HEADER_SIZE, shape=(self.n_records,))
+        return self._mm_cache
 
     def record(self, i: int):
         return self._mm[i]
@@ -188,6 +194,14 @@ class GTD1Dataset(Dataset):
                 continue
             if hdr.N == size and hdr.C == C and hdr.G == G and hdr.n_records > 0:
                 files.append(hdr)
+        # keep only files that overlap the window (suffix of the concatenation)
+        kept, acc = [], 0
+        for f in reversed(files):
+            if acc >= window:
+                break
+            kept.append(f)
+            acc += f.n_records
+        files = kept[::-1]
         self.files = files
         counts = np.array([f.n_records for f in files], dtype=np.int64)
         self.cum = np.concatenate([[0], np.cumsum(counts)])
