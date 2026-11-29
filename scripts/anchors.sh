@@ -22,7 +22,7 @@ NET="${1:?usage: anchors.sh NET [GEN]}"
 GEN="${2:-}"
 # One anchor run at a time. A run takes longer than a generation, so a promotion that finds
 # one running is skipped (cancelling meant no run ever finished); the next free promotion runs.
-LOCK=runs/anchors.lock
+LOCK="${ANCHORS_LOCK:-runs/anchors.lock}"
 if [ -f "$LOCK" ] && kill -0 "$(cat "$LOCK")" 2>/dev/null; then
   echo "anchors: run $(cat "$LOCK") still going; skipping gen ${GEN:-?}"; exit 0
 fi
@@ -53,6 +53,24 @@ TSV="${ANCHORS_TSV:-anchors.tsv}"
 OUTDIR="runs/anchors"
 mkdir -p "$OUTDIR"
 
+# Our side's evaluator: a small dedicated GPU evalserver (ANCHOR_GPU=1, default)
+# or the CPU net (ANCHOR_GPU=0). CPU b15c192@400 took ~7h per 200 KataGo games.
+ASPEC="cpu:$NET"
+if [ "${ANCHOR_GPU:-1}" = "1" ]; then
+  ASOCK="$HOME/weiqi/scratch/anchor-g${GEN}.sock"
+  mkdir -p "$(dirname "$ASOCK")"; rm -f "$ASOCK"
+  PYTHONPATH="$PWD/trainer${PYTHONPATH:+:$PYTHONPATH}" nice -n 15 python3 -m gontrain_trainer.evalserver \
+    --net "$NET" --socket "$ASOCK" --max-batch 64 --gpu-mem-gb "${ANCHOR_GPU_MEM_GB:-1}" \
+    > "$OUTDIR/evalserver_g${GEN}.log" 2>&1 &
+  APID=$!
+  trap 'kill $APID 2>/dev/null; rm -f "$ASOCK"' EXIT
+  for _ in $(seq 1 600); do
+    [ -S "$ASOCK" ] && grep -q listening "$OUTDIR/evalserver_g${GEN}.log" && break
+    sleep 0.1
+  done
+  if [ -S "$ASOCK" ]; then ASPEC="server:$ASOCK"; else echo "anchor evalserver failed; using cpu" >&2; fi
+fi
+
 if [ ! -f "$TSV" ]; then
   printf 'gen\tnet\topponent\tgames\tW\tL\tscore\telo\tci95\tdate\n' > "$TSV"
 fi
@@ -62,7 +80,7 @@ run_one() {
   local label="$1" bspec="$2"
   local log="$OUTDIR/${NETNAME}_${label}.log"
   echo "=== anchor $label: $NET vs $bspec ($GAMES games) ==="
-  nice -n 15 "$ENGINE" match --a "cpu:$NET" --b "$bspec" \
+  nice -n 15 "$ENGINE" match --a "$ASPEC" --b "$bspec" \
     --size "$SIZE" --games "$GAMES" --visits "$VISITS" --threads "$THREADS" \
     --komi "$KOMI" --out "$OUTDIR/sgf_${label}_g${GEN:-x}" > "$log" 2>&1
   local rc=$?
@@ -93,7 +111,10 @@ run_one() {
   echo "anchor $label: W=$w L=$l score=$score% elo=$elo ±$ci -> $TSV"
 }
 
-run_one "gnugo-l10" "gtp:gnugo --mode gtp --level 10 --chinese-rules" || true
+# GNU Go L10 is saturated on 9x9 (net39: 200-0); ANCHOR_GNUGO=1 to run it anyway
+if [ "${ANCHOR_GNUGO:-0}" = "1" ]; then
+  run_one "gnugo-l10" "gtp:gnugo --mode gtp --level 10 --chinese-rules" || true
+fi
 
 if [ -x "$KATAGO_ANCHOR" ]; then
   run_one "katago-b6c96" "gtp:env VISITS=${KATA_VISITS:-100} $KATAGO_ANCHOR" || true
