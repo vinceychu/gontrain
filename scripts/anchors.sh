@@ -44,6 +44,7 @@ else
 fi
 
 GAMES="${ANCHOR_GAMES:-200}"
+ANCHOR_GAMES_DEFAULT="$GAMES"
 VISITS="${ANCHOR_VISITS:-400}"
 THREADS="${ANCHOR_THREADS:-4}"
 SIZE="${ANCHOR_SIZE:-9}"
@@ -116,8 +117,16 @@ if [ "${ANCHOR_GNUGO:-0}" = "1" ]; then
   run_one "gnugo-l10" "gtp:gnugo --mode gtp --level 10 --chinese-rules" || true
 fi
 
+# KataGo ladder: MODEL:VISITS[:GAMES] rungs, easiest first. Labels: katago-b6c96 (=b6c96@100,
+# kept for continuity), else katago-MODEL@VISITS. b6c96@100 was cleared at 56-66% (net91-111).
+KATA_LADDER="${KATA_LADDER:-b6c96:100:200 b6c96:400:100 b10c128:400:100 b15c192:400:100}"
 if [ -x "$KATAGO_ANCHOR" ]; then
-  run_one "katago-b6c96" "gtp:env VISITS=${KATA_VISITS:-100} $KATAGO_ANCHOR" || true
+  for rung in $KATA_LADDER; do
+    IFS=: read -r km kv kg <<< "$rung"
+    label="katago-${km}@${kv}"; [ "$km:$kv" = "b6c96:100" ] && label="katago-b6c96"
+    GAMES="${kg:-$ANCHOR_GAMES_DEFAULT}"
+    run_one "$label" "gtp:env MODEL=$km VISITS=$kv KTHREADS=${KATA_THREADS:-2} $KATAGO_ANCHOR" || true
+  done
 else
   echo "KataGo anchor missing ($KATAGO_ANCHOR); skipped" >&2
 fi
