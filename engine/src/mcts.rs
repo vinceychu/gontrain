@@ -6,6 +6,11 @@
 //! FPU is the parent's network utility minus `0.2 * sqrt(visited policy mass)`.
 //! Virtual loss treats an in-flight child as a win for itself.
 //!
+//! The tuning knobs (cpuct, FPU, score utility, leaf batch) and LCB final-move
+//! selection are overridable without a rebuild through `GONTRAIN_*` environment
+//! variables; every play path builds its opts on [`SearchOpts::from_env`]. With
+//! none set the compiled-in defaults below give today's behaviour bit-for-bit.
+//!
 //! A fresh root's network evaluation counts as one visit; the search then runs
 //! `visits - 1` simulations. Reusing the tree adds `visits` more (or, with
 //! `count_reused`, tops the root up to `visits`) and does not redraw Dirichlet
@@ -28,11 +33,18 @@ use crate::{GLOBALS, PLANES};
 pub const CPUCT: f32 = 1.1;
 pub const FPU_REDUCTION: f32 = 0.2;
 pub const SCORE_UTILITY: f32 = 0.1;
+/// Leaf-gather batch per search step (the batching the virtual loss exists for).
+pub const BATCH: usize = 8;
 pub const NOISE_EPS: f32 = 0.25;
 /// KataGo's forced-playout coefficient `k` in `n_forced = sqrt(k · P · total)`.
 pub const FORCED_PLAYOUTS_K: f32 = 2.0;
 /// KataGo's self-play root policy softmax temperature.
 pub const ROOT_POLICY_TEMP: f32 = 1.03;
+/// LCB move selection: z multiplier on the stdev of a child's mean utility.
+pub const LCB_Z: f32 = 1.96;
+/// LCB move selection: a child needs at least this fraction of the most-visited
+/// child's visits to be eligible.
+pub const LCB_MIN_FRAC: f32 = 0.1;
 
 #[derive(Clone, Debug)]
 pub struct SearchOpts {
@@ -57,6 +69,15 @@ pub struct SearchOpts {
     /// On a reused tree, stop at `visits` total root visits (KataGo's budget) instead
     /// of adding `visits` more. Off = add `visits` more (play default).
     pub count_reused: bool,
+    /// LCB final-move selection (KataGo-style, play only): at temperature 0 pick the
+    /// root child with the highest `mean - lcb_z * stdev_of_mean` instead of the visit
+    /// argmax. Never used for temperature-sampled moves or self-play move choice.
+    pub lcb: bool,
+    /// z multiplier of the LCB.
+    pub lcb_z: f32,
+    /// A child is LCB-eligible only with at least this fraction of the most-visited
+    /// child's visits.
+    pub lcb_min_frac: f32,
 }
 
 impl Default for SearchOpts {
@@ -71,11 +92,145 @@ impl Default for SearchOpts {
             prune_eyes: false,
             min_pass_ply: 0,
             threads: 1,
-            batch: 8,
+            batch: BATCH,
             forced_k: 0.0,
             root_policy_temp: 1.0,
             count_reused: false,
+            lcb: false,
+            lcb_z: LCB_Z,
+            lcb_min_frac: LCB_MIN_FRAC,
         }
+    }
+}
+
+impl SearchOpts {
+    /// The defaults with the `GONTRAIN_*` environment overrides applied — the one
+    /// place every play path (match seats, gtp, serve, self-play, bench) gets its
+    /// tunables from, so they can be A/B-tested without a rebuild. The environment
+    /// is parsed once per process; every invalid value warns once on stderr and
+    /// keeps the default. With none set this equals [`SearchOpts::default`] in the
+    /// overridden fields.
+    pub fn from_env() -> Self {
+        static TUNING: std::sync::OnceLock<SearchTuning> = std::sync::OnceLock::new();
+        let t = TUNING.get_or_init(|| {
+            let (t, warns) = SearchTuning::parse(|k| std::env::var(k).ok());
+            for w in warns {
+                eprintln!("gontrain: ignoring {w}");
+            }
+            t
+        });
+        Self {
+            cpuct: t.cpuct,
+            fpu_reduction: t.fpu_reduction,
+            score_utility: t.score_utility,
+            batch: t.batch,
+            lcb: t.lcb,
+            lcb_z: t.lcb_z,
+            lcb_min_frac: t.lcb_min_frac,
+            ..Self::default()
+        }
+    }
+
+    /// One stderr line with the effective tunables, printed once at startup of
+    /// `match`, `gtp` and `selfplay`, e.g. `search: cpuct=1.1 fpu=0.2 su=0.1 batch=8 lcb=off`.
+    pub fn tuning_line(&self) -> String {
+        let lcb = if self.lcb {
+            format!("on(z={} minfrac={})", self.lcb_z, self.lcb_min_frac)
+        } else {
+            "off".into()
+        };
+        format!(
+            "search: cpuct={} fpu={} su={} batch={} lcb={}",
+            self.cpuct, self.fpu_reduction, self.score_utility, self.batch, lcb
+        )
+    }
+}
+
+/// The `GONTRAIN_*` search knobs (DESIGN.md, "Search tuning knobs"). Parsed once
+/// per process by [`SearchOpts::from_env`]; the defaults are today's constants.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchTuning {
+    pub cpuct: f32,
+    pub fpu_reduction: f32,
+    pub score_utility: f32,
+    pub batch: usize,
+    pub lcb: bool,
+    pub lcb_z: f32,
+    pub lcb_min_frac: f32,
+}
+
+impl Default for SearchTuning {
+    fn default() -> Self {
+        Self {
+            cpuct: CPUCT,
+            fpu_reduction: FPU_REDUCTION,
+            score_utility: SCORE_UTILITY,
+            batch: BATCH,
+            lcb: false,
+            lcb_z: LCB_Z,
+            lcb_min_frac: LCB_MIN_FRAC,
+        }
+    }
+}
+
+impl SearchTuning {
+    /// Defaults with the environment applied; `get` maps a variable name to its
+    /// value (usually [`std::env::var`]). Each value that is set but invalid
+    /// produces one warning; the default stays.
+    pub fn parse(get: impl Fn(&str) -> Option<String>) -> (Self, Vec<String>) {
+        let mut t = Self::default();
+        let mut warns = Vec::new();
+        env_f32(&get, &mut warns, "GONTRAIN_CPUCT", &mut t.cpuct, |x| x > 0.0, "a number > 0");
+        env_f32(&get, &mut warns, "GONTRAIN_FPU", &mut t.fpu_reduction, |x| x >= 0.0, "a number >= 0");
+        env_f32(
+            &get,
+            &mut warns,
+            "GONTRAIN_SCORE_UTILITY",
+            &mut t.score_utility,
+            |x| x >= 0.0,
+            "a number >= 0",
+        );
+        if let Some(v) = get("GONTRAIN_BATCH") {
+            match v.trim().parse::<usize>().ok().filter(|x| *x >= 1) {
+                Some(x) => t.batch = x,
+                None => warns.push(format!(
+                    "GONTRAIN_BATCH='{v}': expected an integer >= 1, keeping {}",
+                    t.batch
+                )),
+            }
+        }
+        if let Some(v) = get("GONTRAIN_LCB") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "on" | "1" => t.lcb = true,
+                "off" | "0" => t.lcb = false,
+                _ => warns.push(format!(
+                    "GONTRAIN_LCB='{v}': expected on|off, keeping {}",
+                    if t.lcb { "on" } else { "off" }
+                )),
+            }
+        }
+        env_f32(&get, &mut warns, "GONTRAIN_LCB_Z", &mut t.lcb_z, |_| true, "a number");
+        env_f32(&get, &mut warns, "GONTRAIN_LCB_MIN_FRAC", &mut t.lcb_min_frac, |_| true, "a number");
+        (t, warns)
+    }
+}
+
+/// One `GONTRAIN_*` float: unset keeps the default, an invalid value pushes one
+/// warning. `slot` still holds the default when the value is rejected.
+fn env_f32(
+    get: &dyn Fn(&str) -> Option<String>,
+    warns: &mut Vec<String>,
+    name: &str,
+    slot: &mut f32,
+    valid: fn(f32) -> bool,
+    expect: &str,
+) {
+    let Some(v) = get(name) else {
+        return;
+    };
+    match v.trim().parse::<f32>().ok().filter(|x| x.is_finite() && valid(*x)) {
+        Some(x) => *slot = x,
+        None => warns.push(format!("{name}='{v}': expected {expect}, keeping {slot}")),
     }
 }
 
@@ -89,6 +244,11 @@ pub struct MoveStat {
     pub prior: f32,
     /// Prior before root noise. Equal to `prior` when noise was not applied.
     pub base_prior: f32,
+    /// Child-side sum of utilities; `util_sum / visits` is the mean the search's
+    /// q maximises (`1 - that` in the root player's view). 0 when `visits == 0`.
+    pub util_sum: f32,
+    /// Child-side sum of squared utilities, for the LCB variance. 0 when `visits == 0`.
+    pub util_sq_sum: f32,
     pub pv: Vec<u16>,
 }
 
@@ -132,6 +292,9 @@ struct Node {
     visits: u32,
     vl: u32,
     util_sum: f32,
+    /// Sum of squared utilities (same view as `util_sum`); `util_sq_sum / visits -
+    /// (util_sum / visits)^2` is the utility variance the LCB selection needs.
+    util_sq_sum: f32,
     win_sum: f32,
     score_sum: f32,
     nn_util: f32,
@@ -151,6 +314,7 @@ impl Node {
             visits: 0,
             vl: 0,
             util_sum: 0.0,
+            util_sq_sum: 0.0,
             win_sum: 0.0,
             score_sum: 0.0,
             nn_util: 0.0,
@@ -336,6 +500,7 @@ impl Searcher {
             node.terminal = true;
             node.visits = want;
             node.util_sum = tv.util * want as f32;
+            node.util_sq_sum = tv.util * tv.util * want as f32;
             node.win_sum = tv.win * want as f32;
             node.score_sum = tv.score * want as f32;
             node.nn_util = tv.util;
@@ -549,6 +714,8 @@ impl Searcher {
                 score_lead,
                 prior: ch.prior,
                 base_prior: ch.base_prior,
+                util_sum: ch.util_sum,
+                util_sq_sum: ch.util_sq_sum,
                 pv: build_pv(&self.nodes, c, n2),
             });
         }
@@ -882,6 +1049,7 @@ fn backup(nodes: &mut [Node], path: &[u32], root: u32, mut util: f32, mut win: f
         }
         node.visits += 1;
         node.util_sum += util;
+        node.util_sq_sum += util * util;
         node.win_sum += win;
         node.score_sum += score;
         util = 1.0 - util;
@@ -1165,6 +1333,54 @@ pub fn select_move(moves: &[MoveStat], temp: f32, rng: &mut Rng) -> u16 {
     moves[moves.len() - 1].mv
 }
 
+/// KataGo-style LCB move selection over the root children: among children with at
+/// least `max(2, lcb_min_frac * max_child_visits)` visits, the one with the highest
+/// `lcb = mean - z * stdev_of_mean`, where `mean = 1 - util_sum / visits` (the
+/// root player's view, the same q the search maximises) and
+/// `stdev_of_mean = sqrt(max(variance, 1e-4) / visits)`. Children under the visit
+/// floor are not eligible (a lucky shallow child cannot win on its mean alone).
+/// `None` when `lcb` is off, or no child reaches the floor — the caller then falls
+/// back to the plain visit argmax.
+pub fn lcb_move(moves: &[MoveStat], opts: &SearchOpts) -> Option<u16> {
+    if !opts.lcb {
+        return None;
+    }
+    let max_v = moves.iter().map(|m| m.visits).max()?;
+    let floor = 2.0f32.max(opts.lcb_min_frac * max_v as f32);
+    let mut best: Option<(f32, u16)> = None;
+    for m in moves {
+        if (m.visits as f32) < floor {
+            continue;
+        }
+        let v = m.visits as f32;
+        let child_mean = m.util_sum / v;
+        let var = m.util_sq_sum / v - child_mean * child_mean;
+        let lcb = (1.0 - child_mean) - opts.lcb_z * (var.max(1e-4) / v).sqrt();
+        let better = match best {
+            Some((b, _)) => lcb > b,
+            None => true,
+        };
+        if better {
+            best = Some((lcb, m.mv));
+        }
+    }
+    best.map(|(_, mv)| mv)
+}
+
+/// The final move for play (match seats, `gtp`, `serve` genmove): [`select_move`]
+/// at the given temperature, except that a temperature-0 pick with `lcb` on uses
+/// [`lcb_move`] instead of the visit argmax. Self-play keeps calling
+/// [`select_move`] directly: LCB must not touch the temperature-sampled opening
+/// moves, and it never changes the recorded policy targets.
+pub fn select_final_move(moves: &[MoveStat], temp: f32, opts: &SearchOpts, rng: &mut Rng) -> u16 {
+    if temp < 1e-3 && opts.lcb {
+        if let Some(mv) = lcb_move(moves, opts) {
+            return mv;
+        }
+    }
+    select_move(moves, temp, rng)
+}
+
 /// Normalised root visit distribution, pass in the last slot.
 ///
 /// Each visit is reweighted by `base_prior / prior`. With Dirichlet noise the
@@ -1265,6 +1481,8 @@ mod policy_tests {
             score_lead: 0.0,
             prior,
             base_prior: base,
+            util_sum: 0.0,
+            util_sq_sum: 0.0,
             pv: Vec::new(),
         }
     }
@@ -1505,5 +1723,175 @@ mod search_tests {
         for m in &r2.moves {
             assert!(b.is_legal(m.mv));
         }
+    }
+}
+
+#[cfg(test)]
+mod tuning_tests {
+    use super::*;
+
+    fn map<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k: &str| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn env_overrides_apply() {
+        let (t, warns) = SearchTuning::parse(map(&[
+            ("GONTRAIN_CPUCT", "0.55"),
+            ("GONTRAIN_FPU", "0"),
+            ("GONTRAIN_SCORE_UTILITY", "0.3"),
+            ("GONTRAIN_BATCH", "1"),
+            ("GONTRAIN_LCB", "on"),
+            ("GONTRAIN_LCB_Z", "2.5"),
+            ("GONTRAIN_LCB_MIN_FRAC", "0.25"),
+        ]));
+        assert_eq!(
+            t,
+            SearchTuning {
+                cpuct: 0.55,
+                fpu_reduction: 0.0,
+                score_utility: 0.3,
+                batch: 1,
+                lcb: true,
+                lcb_z: 2.5,
+                lcb_min_frac: 0.25,
+            }
+        );
+        assert!(warns.is_empty(), "{warns:?}");
+        // `on|off|1|0`, case-insensitive; whitespace is tolerated.
+        let (t, warns) = SearchTuning::parse(map(&[("GONTRAIN_LCB", " OFF "), ("GONTRAIN_BATCH", " 16 ")]));
+        assert!(!t.lcb);
+        assert_eq!(t.batch, 16);
+        assert!(warns.is_empty(), "{warns:?}");
+    }
+
+    #[test]
+    fn invalid_values_warn_and_keep_the_defaults() {
+        let (t, warns) = SearchTuning::parse(map(&[
+            ("GONTRAIN_CPUCT", "0"),          // not > 0
+            ("GONTRAIN_FPU", "-0.1"),          // not >= 0
+            ("GONTRAIN_SCORE_UTILITY", "x"),   // not a number
+            ("GONTRAIN_BATCH", "0"),           // not >= 1
+            ("GONTRAIN_LCB", "maybe"),         // not on|off
+            ("GONTRAIN_LCB_Z", ""),             // empty is invalid
+            ("GONTRAIN_LCB_MIN_FRAC", "inf"),  // not finite
+        ]));
+        assert_eq!(t, SearchTuning::default());
+        assert_eq!(warns.len(), 7, "{warns:?}");
+        for (w, name) in warns.iter().zip([
+            "GONTRAIN_CPUCT",
+            "GONTRAIN_FPU",
+            "GONTRAIN_SCORE_UTILITY",
+            "GONTRAIN_BATCH",
+            "GONTRAIN_LCB",
+            "GONTRAIN_LCB_Z",
+            "GONTRAIN_LCB_MIN_FRAC",
+        ]) {
+            assert!(w.contains(name), "{w}");
+        }
+    }
+
+    #[test]
+    fn unset_environment_leaves_the_defaults() {
+        let (t, warns) = SearchTuning::parse(|_| None);
+        assert!(warns.is_empty(), "{warns:?}");
+        // The default tuning is exactly today's search: applying it to the opts
+        // (what SearchOpts::from_env does with an empty environment) changes
+        // nothing.
+        let d = SearchOpts::default();
+        assert_eq!(t.cpuct, d.cpuct);
+        assert_eq!(t.fpu_reduction, d.fpu_reduction);
+        assert_eq!(t.score_utility, d.score_utility);
+        assert_eq!(t.batch, d.batch);
+        assert!(!t.lcb);
+        assert_eq!(t.lcb_z, d.lcb_z);
+        assert_eq!(t.lcb_min_frac, d.lcb_min_frac);
+    }
+}
+
+#[cfg(test)]
+mod lcb_tests {
+    use super::*;
+    use crate::eval::UniformEvaluator;
+
+    /// A child whose every backup carried the same utility `mean_util`
+    /// (child view): zero variance, so the LCB is `1 - mean_util` minus only
+    /// the small `sqrt(1e-4 / visits)` penalty.
+    fn stat(mv: u16, visits: u32, mean_util: f32) -> MoveStat {
+        let v = visits as f32;
+        MoveStat {
+            mv,
+            visits,
+            winrate: 1.0 - mean_util,
+            score_lead: 0.0,
+            prior: 0.1,
+            base_prior: 0.1,
+            util_sum: mean_util * v,
+            util_sq_sum: mean_util * mean_util * v,
+            pv: Vec::new(),
+        }
+    }
+
+    fn on() -> SearchOpts {
+        SearchOpts { lcb: true, ..SearchOpts::default() }
+    }
+
+    #[test]
+    fn lcb_prefers_a_higher_mean_over_more_visits() {
+        // The most-visited child is clearly worse (mean 0.50 vs 0.65); with LCB
+        // on, the slightly-less-visited child with the better mean wins.
+        let moves = vec![stat(12, 90, 0.35), stat(5, 100, 0.50)];
+        assert_eq!(lcb_move(&moves, &on()), Some(12));
+        assert_eq!(select_final_move(&moves, 0.0, &on(), &mut Rng::new(1)), 12);
+        // LCB off: exactly today's pick, the visit argmax.
+        let off = SearchOpts::default();
+        assert_eq!(select_final_move(&moves, 0.0, &off, &mut Rng::new(1)), 5);
+        assert_eq!(select_move(&moves, 0.0, &mut Rng::new(1)), 5);
+        // Sampled plies (temperature > 0) never use LCB.
+        assert_eq!(
+            select_final_move(&moves, 1.0, &on(), &mut Rng::new(1)),
+            select_move(&moves, 1.0, &mut Rng::new(1))
+        );
+    }
+
+    #[test]
+    fn lcb_ignores_children_under_the_visit_floor() {
+        // A child with a great mean but only 3 visits stays under the floor
+        // (max(2, 0.1 * 100) = 10) and cannot win.
+        let moves = vec![stat(12, 90, 0.35), stat(5, 100, 0.50), stat(0, 3, 0.05)];
+        assert_eq!(lcb_move(&moves, &on()), Some(12));
+        // No child reaches the floor of 2 visits: fall back to the visit argmax.
+        let tiny = vec![stat(0, 1, 0.05), stat(1, 0, 0.50)];
+        assert_eq!(lcb_move(&tiny, &on()), None);
+        assert_eq!(select_final_move(&tiny, 0.0, &on(), &mut Rng::new(1)), 0);
+        // A higher min_frac tightens the floor: at 0.95 the 90-visit child is out.
+        let strict = SearchOpts { lcb: true, lcb_min_frac: 0.95, ..SearchOpts::default() };
+        assert_eq!(lcb_move(&moves, &strict), Some(5));
+    }
+
+    #[test]
+    fn lcb_on_a_real_search_picks_a_legal_root_child() {
+        // Wiring check: util_sq_sum accumulated by backup gives every child of a
+        // uniform search a constant-utility mean, so the highest LCB is the
+        // most-visited child — the same pick as today's argmax.
+        let b = Board::new(5, 7.5);
+        let mut s = Searcher::new();
+        let mut rng = Rng::new(2);
+        let o = SearchOpts { visits: 100, lcb: true, ..SearchOpts::default() };
+        let r = s.search(&b, &UniformEvaluator, &o, &mut rng).unwrap();
+        let mv = lcb_move(&r.moves, &o).expect("visited children exist");
+        let m = r.moves.iter().find(|m| m.mv == mv).unwrap();
+        assert_eq!(m.visits, r.moves.iter().map(|m| m.visits).max().unwrap());
+        assert!(b.is_legal(mv));
+        // LCB off on the same search: the pick equals today's select_move.
+        let mut rng2 = Rng::new(2);
+        let argmax = select_move(&r.moves, 0.0, &mut rng2);
+        let off = SearchOpts { visits: 100, ..SearchOpts::default() };
+        assert_eq!(select_final_move(&r.moves, 0.0, &off, &mut rng2), argmax);
     }
 }

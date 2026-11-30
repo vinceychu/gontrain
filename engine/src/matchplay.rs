@@ -158,12 +158,11 @@ impl Seat {
                     // Same guard rails as self-play: no own-eye filling, no pass in the first half.
                     prune_eyes: true,
                     min_pass_ply: (board.n2() / 2) as u16,
-                    batch: 8,
-                    ..SearchOpts::default()
+                    ..SearchOpts::from_env()
                 };
                 let result = s.searcher.search(board, s.eval.as_ref(), &opts, rng)?;
                 let temp = if opening { 1.0 } else { 0.0 };
-                let mv = mcts::select_move(&result.moves, temp, rng);
+                let mv = mcts::select_final_move(&result.moves, temp, &opts, rng);
                 s.searcher.advance(mv);
                 Ok(Choice::Move(mv))
             }
@@ -210,6 +209,7 @@ pub fn config_from_args(argv: &[String]) -> Result<Config, String> {
 
 pub fn run_cli(argv: &[String]) -> Result<(), String> {
     let cfg = config_from_args(argv)?;
+    eprintln!("{}", SearchOpts::from_env().tuning_line());
     let report = run(&cfg)?;
     print_report(&cfg, &report);
     Ok(())

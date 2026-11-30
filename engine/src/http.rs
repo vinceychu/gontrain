@@ -361,9 +361,9 @@ fn post_genmove(state: &State, body: &str) -> Result<Json, (u16, Json)> {
     {
         return Err((400, err_json("game over")));
     }
-    let result = search_in(&mut store, &id, visits, threads).map_err(|e| (500, err_json(&e)))?;
+    let (result, search_opts) = search_in(&mut store, &id, visits, threads).map_err(|e| (500, err_json(&e)))?;
     let n = store.games[&id].game.board().n();
-    let mv = mcts::select_move(&result.moves, 0.0, &mut store.rng);
+    let mv = mcts::select_final_move(&result.moves, 0.0, &search_opts, &mut store.rng);
     if play {
         let slot = store.games.get_mut(&id).unwrap();
         slot.searcher.advance(mv);
@@ -397,7 +397,7 @@ fn post_analyze(state: &State, body: &str) -> Result<Json, (u16, Json)> {
             return Err((404, err_json("unknown game")));
         }
         let n = store.games[&id].game.board().n();
-        let result = search_in(&mut store, &id, visits, threads).map_err(|e| (500, err_json(&e)))?;
+        let (result, _) = search_in(&mut store, &id, visits, threads).map_err(|e| (500, err_json(&e)))?;
         return Ok(analyze_json(n, &result));
     }
     let size = v
@@ -428,7 +428,12 @@ fn post_analyze(state: &State, body: &str) -> Result<Json, (u16, Json)> {
     Ok(analyze_json(size, &result))
 }
 
-fn search_in(store: &mut Store, id: &str, visits: u32, threads: usize) -> Result<SearchResult, String> {
+fn search_in(
+    store: &mut Store,
+    id: &str,
+    visits: u32,
+    threads: usize,
+) -> Result<(SearchResult, SearchOpts), String> {
     let eval = Arc::clone(&store.eval);
     let opts = opts(visits, threads);
     let (board, mut searcher) = {
@@ -444,7 +449,7 @@ fn search_in(store: &mut Store, id: &str, visits: u32, threads: usize) -> Result
     if let Some(slot) = store.games.get_mut(id) {
         slot.searcher = searcher;
     }
-    result
+    result.map(|r| (r, opts))
 }
 
 fn opts(visits: u32, threads: usize) -> SearchOpts {
@@ -453,8 +458,7 @@ fn opts(visits: u32, threads: usize) -> SearchOpts {
         threads: cli::clamp_threads(threads),
         noise: false,
         prune_eyes: false,
-        batch: 8,
-        ..SearchOpts::default()
+        ..SearchOpts::from_env()
     }
 }
 
@@ -565,6 +569,7 @@ pub fn run_cli(argv: &[String]) -> Result<(), String> {
         return Err("missing --net".into());
     };
     let eval = crate::eval::open_evaluator(&spec, 1)?;
+    eprintln!("{}", SearchOpts::from_env().tuning_line());
     let running = spawn(Config {
         bind: bind.clone(),
         port: port as u16,

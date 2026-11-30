@@ -226,11 +226,10 @@ impl GameState {
             prune_eyes: true,
             min_pass_ply: (cfg.size * cfg.size / 2) as u16,
             threads: search_threads,
-            batch: 8,
             forced_k: if full { cfg.forced_k } else { 0.0 },
             root_policy_temp: if full { cfg.policy_temp } else { 1.0 },
             count_reused: !full && cfg.fast_reuse,
-            ..SearchOpts::default()
+            ..SearchOpts::from_env()
         };
     }
 

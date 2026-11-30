@@ -169,7 +169,7 @@ impl Engine {
             "lz-genmove_analyze" => self.genmove_cmd(args, false, true),
             "kata-genmove_analyze" => self.genmove_cmd(args, true, true),
             "gontrain-ownership" => {
-                let result = self.think()?;
+                let (result, _) = self.think()?;
                 Ok(Dispatch::Text(fmt_ownership(&result.ownership)))
             }
             _ => Err("unknown command".into()),
@@ -219,9 +219,9 @@ impl Engine {
         }
         let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
         let an = parse_analyze_args(rest)?;
-        let result = self.think()?;
+        let (result, opts) = self.think()?;
         let n = self.game.board().n();
-        let mv = mcts::select_move(&result.moves, 0.0, &mut self.rng);
+        let mv = mcts::select_final_move(&result.moves, 0.0, &opts, &mut self.rng);
         self.searcher.advance(mv);
         self.game
             .play(mv)
@@ -254,7 +254,7 @@ impl Engine {
                 return Err("turn mismatch".into());
             }
         }
-        let result = self.think()?;
+        let (result, _) = self.think()?;
         Ok(Dispatch::Text(info_block(
             self.game.board(),
             &result,
@@ -326,19 +326,20 @@ impl Engine {
         Ok(Dispatch::Empty)
     }
 
-    fn think(&mut self) -> Result<SearchResult, String> {
+    fn think(&mut self) -> Result<(SearchResult, SearchOpts), String> {
         let color = self.game.board().to_move();
         match self.budget(color) {
             Budget::Visits(v) => {
                 let opts = self.opts(v);
                 self.searcher
                     .search(self.game.board(), self.eval.as_ref(), &opts, &mut self.rng)
+                    .map(|r| (r, opts))
             }
             Budget::Secs(secs) => self.think_for(Duration::from_secs_f64(secs.max(0.05))),
         }
     }
 
-    fn think_for(&mut self, budget: Duration) -> Result<SearchResult, String> {
+    fn think_for(&mut self, budget: Duration) -> Result<(SearchResult, SearchOpts), String> {
         let start = Instant::now();
         let mut opts = self.opts(16);
         let mut last = self
@@ -350,7 +351,7 @@ impl Engine {
                 .searcher
                 .search(self.game.board(), self.eval.as_ref(), &opts, &mut self.rng)?;
         }
-        Ok(last)
+        Ok((last, opts))
     }
 
     fn opts(&self, visits: u32) -> SearchOpts {
@@ -359,8 +360,7 @@ impl Engine {
             threads: self.threads,
             noise: false,
             prune_eyes: false,
-            batch: 8,
-            ..SearchOpts::default()
+            ..SearchOpts::from_env()
         }
     }
 
@@ -805,9 +805,10 @@ pub fn run_cli(argv: &[String]) -> Result<(), String> {
     } else if let Some(ev) = a.opt("evaluator") {
         ev.to_string()
     } else {
-        return Err("missing --net".into());
+        return Err("missing --net or --evaluator".into());
     };
     let eval = crate::eval::open_evaluator(&spec, 1)?;
+    eprintln!("{}", SearchOpts::from_env().tuning_line());
     let mut engine = Engine::new(eval, visits, threads, move_time, seed);
     if let Some(n) = a.opt("size") {
         let n: usize = n.parse().map_err(|_| "bad --size".to_string())?;
