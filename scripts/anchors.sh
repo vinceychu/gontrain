@@ -46,7 +46,7 @@ fi
 GAMES="${ANCHOR_GAMES:-200}"
 ANCHOR_GAMES_DEFAULT="$GAMES"
 VISITS="${ANCHOR_VISITS:-400}"
-THREADS="${ANCHOR_THREADS:-4}"
+THREADS="${ANCHOR_THREADS:-3}"   # parallel games; 4G unit memory cap with KataGo b15c192
 SIZE="${ANCHOR_SIZE:-9}"
 KOMI="${ANCHOR_KOMI:-7.5}"
 KATAGO_ANCHOR="${KATAGO_ANCHOR:-$HOME/weiqi/anchors/katago/anchor.sh}"
