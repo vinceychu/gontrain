@@ -324,6 +324,7 @@ while [ "$GEN" -le "$MAX_GEN" ]; do
     if [ "$GATE_GPU" != "0" ] && ensure_cand_server "nets/cand_${GEN}.gtnn"; then
       nice -n 15 "$ENGINE" match --a "server:$CAND_SOCKET" --b "server:$SOCKET" \
         --size "$SIZE" --games "$GATE_GAMES" --visits "$GATE_VISITS" \
+        --paired-openings on --opening-plies "${GATE_OPENING_PLIES:-6}" \
         --threads "$THREADS" > "$MATCH_LOG" 2>&1 || true
       if grep -q '^RESULT' "$MATCH_LOG"; then
         ran_gpu=1
@@ -340,6 +341,7 @@ while [ "$GEN" -le "$MAX_GEN" ]; do
       nice -n 15 "$ENGINE" match --a "cpu:nets/cand_${GEN}.gtnn" \
         --b "cpu:nets/best.gtnn" --size "$SIZE" --games "$GATE_GAMES" \
         --visits "$GATE_VISITS" --threads "$THREADS" \
+        --paired-openings on --opening-plies "${GATE_OPENING_PLIES:-6}" \
         > "$MATCH_LOG" 2>&1 || true
     fi
     stop_cand_server  # gate over; free the GPU memory for selfplay/training

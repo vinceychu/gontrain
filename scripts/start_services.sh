@@ -15,7 +15,7 @@ if [ "$what" = loop ] || [ "$what" = all ]; then
     -E SIZE="${SIZE:-9}" -E THREADS="${THREADS:-8}" -E PARALLEL_GAMES="${PARALLEL_GAMES:-256}" \
     -E TARGET_POSITIONS="${TARGET_POSITIONS:-150000}" -E FULL_VISITS="${FULL_VISITS:-400}" \
     -E FAST_VISITS="${FAST_VISITS:-80}" -E TRAIN_STEPS="${TRAIN_STEPS:-3000}" \
-    -E GATE_GAMES="${GATE_GAMES:-400}" -E GATE_VISITS="${GATE_VISITS:-200}" -E F="${F:-64}" -E B="${B:-6}" \
+    -E TRAIN_WINDOW="${TRAIN_WINDOW:-6000000}" -E LR="${LR:-1e-3}" -E GATE_GAMES="${GATE_GAMES:-400}" -E GATE_VISITS="${GATE_VISITS:-200}" -E F="${F:-64}" -E B="${B:-6}" \
     -E GROW_AT_GEN="${GROW_AT_GEN:-8:10:128,25:15:192}" -E GATE_GPU="${GATE_GPU:-auto}" -E BROWSER_NET="${BROWSER_NET:-0}" -E EVAL_MEM_GB="${EVAL_MEM_GB:-3}" \
     bash -lc 'exec bash scripts/loop.sh >> runs-loop.log 2>&1'
 fi
