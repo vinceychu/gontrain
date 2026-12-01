@@ -158,6 +158,7 @@ impl Seat {
                     // Same guard rails as self-play: no own-eye filling, no pass in the first half.
                     prune_eyes: true,
                     min_pass_ply: (board.n2() / 2) as u16,
+                    batch: mcts::play_batch(),
                     ..SearchOpts::from_env()
                 };
                 let result = s.searcher.search(board, s.eval.as_ref(), &opts, rng)?;

@@ -82,7 +82,7 @@ run_one() {
   local log="$OUTDIR/${NETNAME}_${label}.log"
   echo "=== anchor $label: $NET vs $bspec ($GAMES games) ==="
   nice -n 15 "$ENGINE" match --a "$ASPEC" --b "$bspec" \
-    --size "$SIZE" --games "$GAMES" --visits "$VISITS" --threads "$THREADS" \
+    --size "$SIZE" --games "$GAMES" --visits "$VISITS" --threads 1 --parallel-games "$THREADS" \
     --komi "$KOMI" --out "$OUTDIR/sgf_${label}_g${GEN:-x}" > "$log" 2>&1
   local rc=$?
   # RESULT games=G a_wins=W b_wins=L draws=D score=S elo=E ci95=C

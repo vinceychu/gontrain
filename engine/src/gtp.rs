@@ -359,7 +359,11 @@ impl Engine {
             visits: visits.max(1),
             threads: self.threads,
             noise: false,
-            prune_eyes: false,
+            // Same guard rails as match seats: without them the gtp seat scored 37% vs the
+            // internal seat at identical settings.
+            prune_eyes: true,
+            min_pass_ply: (self.game.board().n2() / 2) as u16,
+            batch: mcts::play_batch(),
             ..SearchOpts::from_env()
         }
     }

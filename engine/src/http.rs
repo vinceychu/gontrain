@@ -457,7 +457,8 @@ fn opts(visits: u32, threads: usize) -> SearchOpts {
         visits: visits.max(1),
         threads: cli::clamp_threads(threads),
         noise: false,
-        prune_eyes: false,
+        prune_eyes: true,
+        batch: mcts::play_batch(),
         ..SearchOpts::from_env()
     }
 }

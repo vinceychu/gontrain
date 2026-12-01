@@ -30,7 +30,21 @@ use crate::nn::HeadOut;
 use crate::rng::Rng;
 use crate::{GLOBALS, PLANES};
 
-pub const CPUCT: f32 = 1.1;
+/// 0.8 (was 1.1): with leaf batch 2 it scored 74% vs KataGo b6c96 at equal 400 visits
+/// (1.1 + batch 8: 61%), 2026-12-01.
+pub const CPUCT: f32 = 0.8;
+/// Leaf batch for play searches (match seats, gtp, serve). Self-play keeps the
+/// `SearchOpts` default and batches across games.
+pub const PLAY_BATCH: usize = 2;
+
+/// Leaf batch for play: `GONTRAIN_BATCH` if set and valid, else [`PLAY_BATCH`].
+pub fn play_batch() -> usize {
+    std::env::var("GONTRAIN_BATCH")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&b| b >= 1)
+        .unwrap_or(PLAY_BATCH)
+}
 pub const FPU_REDUCTION: f32 = 0.2;
 pub const SCORE_UTILITY: f32 = 0.1;
 /// Leaf-gather batch per search step (the batching the virtual loss exists for).
