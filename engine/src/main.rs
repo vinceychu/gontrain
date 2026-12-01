@@ -64,6 +64,7 @@ gontrain {VERSION}
            [--gtd-version 2|1] [--profile]
   match --a SPEC --b SPEC --size N --games K [--visits V] [--threads T]
         [--komi K] [--seed S] [--out DIR] [--parallel-games P]
+        [--opening-plies K (2)] [--paired-openings on|off] [--opening-visits V (32)]
         SPEC = uniform | cpu:NET | server:SOCK | gtp:COMMAND
   gtp --net NET [--visits V | --time SECONDS] [--threads T] [--seed S]
   serve --net NET [--port 8642] [--bind 127.0.0.1] [--visits V] [--threads T]

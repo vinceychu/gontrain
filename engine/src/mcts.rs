@@ -10,6 +10,9 @@
 //! selection are overridable without a rebuild through `GONTRAIN_*` environment
 //! variables; every play path builds its opts on [`SearchOpts::from_env`]. With
 //! none set the compiled-in defaults below give today's behaviour bit-for-bit.
+//! KataGo-style refinements (log-growing cpuct, parent-average FPU base, a root-only
+//! FPU reduction, random-symmetry leaf evaluation, dynamic score utility) are
+//! further knobs, all off by default.
 //!
 //! A fresh root's network evaluation counts as one visit; the search then runs
 //! `visits - 1` simulations. Reusing the tree adds `visits` more (or, with
@@ -59,6 +62,9 @@ pub const LCB_Z: f32 = 1.96;
 /// LCB move selection: a child needs at least this fraction of the most-visited
 /// child's visits to be eligible.
 pub const LCB_MIN_FRAC: f32 = 0.1;
+/// `cpuct` log-growth base (KataGo's `cpuctExplorationBase`), used only when
+/// `cpuct_log > 0`.
+pub const CPUCT_BASE: f32 = 500.0;
 
 #[derive(Clone, Debug)]
 pub struct SearchOpts {
@@ -92,6 +98,20 @@ pub struct SearchOpts {
     /// A child is LCB-eligible only with at least this fraction of the most-visited
     /// child's visits.
     pub lcb_min_frac: f32,
+    /// KataGo-style refinements, all off by default (DESIGN.md "Search tuning knobs").
+    /// `cpuct` grows as `cpuct + cpuct_log * ln((parent_visits + cpuct_base) / cpuct_base)`.
+    /// 0 = constant `cpuct`.
+    pub cpuct_log: f32,
+    pub cpuct_base: f32,
+    /// FPU base = the parent's mean backed-up utility instead of its network utility.
+    pub fpu_parent_avg: bool,
+    /// FPU reduction at the root only; `None` = `fpu_reduction`.
+    pub fpu_root: Option<f32>,
+    /// Evaluate each leaf under a random one of the 8 board symmetries.
+    pub symmetry: bool,
+    /// Dynamic score utility: adds `dyn_score * tanh((score - root_score) / 10)`.
+    /// 0 = off.
+    pub dyn_score: f32,
 }
 
 impl Default for SearchOpts {
@@ -113,6 +133,12 @@ impl Default for SearchOpts {
             lcb: false,
             lcb_z: LCB_Z,
             lcb_min_frac: LCB_MIN_FRAC,
+            cpuct_log: 0.0,
+            cpuct_base: CPUCT_BASE,
+            fpu_parent_avg: false,
+            fpu_root: None,
+            symmetry: false,
+            dyn_score: 0.0,
         }
     }
 }
@@ -141,21 +167,54 @@ impl SearchOpts {
             lcb: t.lcb,
             lcb_z: t.lcb_z,
             lcb_min_frac: t.lcb_min_frac,
+            cpuct_log: t.cpuct_log,
+            cpuct_base: t.cpuct_base,
+            fpu_parent_avg: t.fpu_parent_avg,
+            fpu_root: t.fpu_root,
+            symmetry: t.symmetry,
+            dyn_score: t.dyn_score,
             ..Self::default()
         }
     }
 
+    /// Effective exploration constant at a parent with `parent_visits` visits.
+    /// Exactly `cpuct` when `cpuct_log` is 0.
+    #[inline]
+    pub fn cpuct_at(&self, parent_visits: u32) -> f32 {
+        cpuct_at(self.cpuct, self.cpuct_log, self.cpuct_base, parent_visits)
+    }
+
     /// One stderr line with the effective tunables, printed once at startup of
-    /// `match`, `gtp` and `selfplay`, e.g. `search: cpuct=1.1 fpu=0.2 su=0.1 batch=8 lcb=off`.
+    /// `match`, `gtp` and `selfplay`, e.g. `search: cpuct=0.8 fpu=0.2 su=0.1 batch=8 lcb=off
+    /// cpuct_log=off fpu_base=nn fpu_root=same sym=off dyn_score=off`.
     pub fn tuning_line(&self) -> String {
         let lcb = if self.lcb {
             format!("on(z={} minfrac={})", self.lcb_z, self.lcb_min_frac)
         } else {
             "off".into()
         };
+        let cpuct_log = if self.cpuct_log > 0.0 {
+            format!("{}(base={})", self.cpuct_log, self.cpuct_base)
+        } else {
+            "off".into()
+        };
+        let fpu_root = match self.fpu_root {
+            Some(x) => format!("{x}"),
+            None => "same".into(),
+        };
+        let dyn_score = if self.dyn_score > 0.0 { format!("{}", self.dyn_score) } else { "off".into() };
         format!(
-            "search: cpuct={} fpu={} su={} batch={} lcb={}",
-            self.cpuct, self.fpu_reduction, self.score_utility, self.batch, lcb
+            "search: cpuct={} fpu={} su={} batch={} lcb={} cpuct_log={} fpu_base={} fpu_root={} sym={} dyn_score={}",
+            self.cpuct,
+            self.fpu_reduction,
+            self.score_utility,
+            self.batch,
+            lcb,
+            cpuct_log,
+            if self.fpu_parent_avg { "parent" } else { "nn" },
+            fpu_root,
+            if self.symmetry { "on" } else { "off" },
+            dyn_score
         )
     }
 }
@@ -171,6 +230,12 @@ pub struct SearchTuning {
     pub lcb: bool,
     pub lcb_z: f32,
     pub lcb_min_frac: f32,
+    pub cpuct_log: f32,
+    pub cpuct_base: f32,
+    pub fpu_parent_avg: bool,
+    pub fpu_root: Option<f32>,
+    pub symmetry: bool,
+    pub dyn_score: f32,
 }
 
 impl Default for SearchTuning {
@@ -183,6 +248,12 @@ impl Default for SearchTuning {
             lcb: false,
             lcb_z: LCB_Z,
             lcb_min_frac: LCB_MIN_FRAC,
+            cpuct_log: 0.0,
+            cpuct_base: CPUCT_BASE,
+            fpu_parent_avg: false,
+            fpu_root: None,
+            symmetry: false,
+            dyn_score: 0.0,
         }
     }
 }
@@ -225,6 +296,23 @@ impl SearchTuning {
         }
         env_f32(&get, &mut warns, "GONTRAIN_LCB_Z", &mut t.lcb_z, |_| true, "a number");
         env_f32(&get, &mut warns, "GONTRAIN_LCB_MIN_FRAC", &mut t.lcb_min_frac, |_| true, "a number");
+        env_f32(&get, &mut warns, "GONTRAIN_CPUCT_LOG", &mut t.cpuct_log, |x| x >= 0.0, "a number >= 0");
+        env_f32(&get, &mut warns, "GONTRAIN_CPUCT_BASE", &mut t.cpuct_base, |x| x > 0.0, "a number > 0");
+        env_bool(&get, &mut warns, "GONTRAIN_FPU_PARENT_AVG", &mut t.fpu_parent_avg);
+        if let Some(v) = get("GONTRAIN_FPU_ROOT") {
+            match v.trim().parse::<f32>().ok().filter(|x| x.is_finite() && *x >= 0.0) {
+                Some(x) => t.fpu_root = Some(x),
+                None => warns.push(format!(
+                    "GONTRAIN_FPU_ROOT='{v}': expected a number >= 0, keeping {}",
+                    match t.fpu_root {
+                        Some(x) => format!("{x}"),
+                        None => "the FPU reduction".into(),
+                    }
+                )),
+            }
+        }
+        env_bool(&get, &mut warns, "GONTRAIN_SYMMETRY", &mut t.symmetry);
+        env_f32(&get, &mut warns, "GONTRAIN_DYN_SCORE", &mut t.dyn_score, |x| x >= 0.0, "a number >= 0");
         (t, warns)
     }
 }
@@ -245,6 +333,92 @@ fn env_f32(
     match v.trim().parse::<f32>().ok().filter(|x| x.is_finite() && valid(*x)) {
         Some(x) => *slot = x,
         None => warns.push(format!("{name}='{v}': expected {expect}, keeping {slot}")),
+    }
+}
+
+/// One `GONTRAIN_*` switch: `on|off|1|0` (case-insensitive); anything else warns
+/// once and keeps the default.
+fn env_bool(get: &dyn Fn(&str) -> Option<String>, warns: &mut Vec<String>, name: &str, slot: &mut bool) {
+    let Some(v) = get(name) else {
+        return;
+    };
+    match v.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" => *slot = true,
+        "off" | "0" => *slot = false,
+        _ => warns.push(format!(
+            "{name}='{v}': expected on|off, keeping {}",
+            if *slot { "on" } else { "off" }
+        )),
+    }
+}
+
+#[inline]
+fn cpuct_at(cpuct: f32, cpuct_log: f32, base: f32, parent_visits: u32) -> f32 {
+    if cpuct_log > 0.0 {
+        cpuct + cpuct_log * ((parent_visits as f32 + base) / base).ln()
+    } else {
+        cpuct
+    }
+}
+
+/// The PUCT selection parameters of one search, from [`SearchOpts`].
+#[derive(Clone, Copy)]
+struct Sel {
+    cpuct: f32,
+    cpuct_log: f32,
+    cpuct_base: f32,
+    fpu_red: f32,
+    fpu_root: f32,
+    fpu_parent_avg: bool,
+    forced_k: f32,
+}
+
+impl Sel {
+    fn new(o: &SearchOpts) -> Self {
+        Self {
+            cpuct: o.cpuct,
+            cpuct_log: o.cpuct_log,
+            cpuct_base: o.cpuct_base,
+            fpu_red: o.fpu_reduction,
+            fpu_root: o.fpu_root.unwrap_or(o.fpu_reduction),
+            fpu_parent_avg: o.fpu_parent_avg,
+            forced_k: o.forced_k,
+        }
+    }
+}
+
+/// Leaf utility: the static `winrate + su * tanh(score / 20)`, plus (with
+/// `dyn_score > 0`) `dyn_score * tanh((score - root_score) / 10)` where
+/// `root_score` is turned into the leaf's view (sign flips every ply). Both terms
+/// are odd in (score, root_score), so `1 - u` in the backup is still the parent's
+/// utility.
+#[derive(Clone, Copy)]
+struct Util {
+    su: f32,
+    dyn_score: f32,
+    /// The root's mean score (root side-to-move view), fixed for one search.
+    root_score: f32,
+}
+
+impl Util {
+    /// `depth` = plies below the root (path length - 1).
+    #[inline]
+    fn at(&self, win: f32, score: f32, depth: usize) -> f32 {
+        let mut u = utility(win, score, self.su);
+        if self.dyn_score > 0.0 {
+            let r = if depth % 2 == 1 { -self.root_score } else { self.root_score };
+            u += self.dyn_score * ((score - r) / 10.0).tanh();
+        }
+        u
+    }
+
+    /// [`terminal_value`] with the dynamic score term.
+    fn terminal(&self, board: &Board, depth: usize) -> TermValue {
+        let mut tv = terminal_value(board, self.su);
+        if self.dyn_score > 0.0 {
+            tv.util = self.at(tv.win, tv.score, depth);
+        }
+        tv
     }
 }
 
@@ -293,6 +467,14 @@ pub struct Searcher {
     pending: Vec<PendingLeaf>,
     paths: Vec<u32>,
     scratch: Option<Board>,
+    /// Picks each leaf's symmetry (`symmetry` on); reseeded from the caller's RNG at
+    /// every [`Self::begin`], so a fixed seed stays reproducible.
+    sym_rng: Rng,
+    sym_buf: Vec<f32>,
+    /// Root mean score for the dynamic score utility, fixed during one search.
+    root_score: f32,
+    /// Fresh root: `root_score` is set from the root's network eval when it arrives.
+    root_score_pending: bool,
 }
 
 /// Children of a node are contiguous in the arena: `first .. first + nch`.
@@ -350,6 +532,8 @@ struct PendingLeaf {
     key: u64,
     /// Legal, non-pruned points to expand (pass is always added).
     moves: PointMask,
+    /// Symmetry the leaf's planes were encoded under (0 = identity).
+    sym: u8,
 }
 
 enum Descend {
@@ -379,7 +563,15 @@ impl Searcher {
             pending: Vec::new(),
             paths: Vec::new(),
             scratch: None,
+            sym_rng: Rng::new(0),
+            sym_buf: Vec::new(),
+            root_score: 0.0,
+            root_score_pending: false,
         }
+    }
+
+    fn util(&self, opts: &SearchOpts) -> Util {
+        Util { su: opts.score_utility, dyn_score: opts.dyn_score, root_score: self.root_score }
     }
 
     pub fn clear(&mut self) {
@@ -394,6 +586,8 @@ impl Searcher {
         self.stalled = false;
         self.pending.clear();
         self.paths.clear();
+        self.root_score = 0.0;
+        self.root_score_pending = false;
     }
 
     /// Nodes in the arena (including ones left over from earlier roots).
@@ -492,7 +686,13 @@ impl Searcher {
         self.own_sum.clear();
         self.own_sum.resize(board.n2(), 0.0);
         self.own_n = 0;
+        if opts.symmetry {
+            self.sym_rng = Rng::new(rng.next_u64());
+        }
+        self.root_score_pending = false;
         if same {
+            let r = &self.nodes[self.root as usize];
+            self.root_score = r.score_sum / r.visits.max(1) as f32;
             let cur = self.nodes[self.root as usize].visits;
             self.target = if opts.count_reused { cur.max(want) } else { cur.saturating_add(want) };
             self.prep_root(board.n(), opts, rng);
@@ -504,10 +704,13 @@ impl Searcher {
         self.noised = false;
         self.tempered = false;
         self.target = want;
+        self.root_score = 0.0;
+        self.root_score_pending = true;
         let mut root = Node::child(PASS, 1.0);
         root.key = key;
         self.nodes.push(root);
         if board.game_over() {
+            self.root_score_pending = false;
             let tv = terminal_value(board, opts.score_utility);
             let node = &mut self.nodes[0];
             node.expanded = true;
@@ -570,29 +773,23 @@ impl Searcher {
         let mut leaves = 0usize;
         let mut terminals = 0u32;
         let batch = if root_open { opts.batch.max(1) } else { 1 };
-        let forced = opts.forced_k;
+        let sel = Sel::new(opts);
+        let util = self.util(opts);
+        let n = board.n();
         for _ in 0..batch {
             if self.nodes[root as usize].visits + leaves as u32 >= self.target {
                 break;
             }
             scratch.copy_from(board);
             let start = self.paths.len();
-            match descend(
-                &mut self.nodes,
-                root,
-                &mut scratch,
-                opts.cpuct,
-                opts.fpu_reduction,
-                forced,
-                &mut self.paths,
-            ) {
+            match descend(&mut self.nodes, root, &mut scratch, &sel, &mut self.paths) {
                 Descend::Blocked => {
                     self.paths.truncate(start);
                     break;
                 }
                 Descend::Terminal => {
                     let path = &self.paths[start..];
-                    let tv = terminal_value(&scratch, opts.score_utility);
+                    let tv = util.terminal(&scratch, path.len() - 1);
                     backup(&mut self.nodes, path, root, tv.util, tv.win, tv.score);
                     add_own(&mut self.own_sum, &mut self.own_n, &tv.own, path.len());
                     self.paths.truncate(start);
@@ -603,7 +800,7 @@ impl Searcher {
                     if scratch.game_over() {
                         mark_terminal(&mut self.nodes, leaf, &scratch, opts.score_utility);
                         let path = &self.paths[start..];
-                        let tv = terminal_value(&scratch, opts.score_utility);
+                        let tv = util.terminal(&scratch, path.len() - 1);
                         backup(&mut self.nodes, path, root, tv.util, tv.win, tv.score);
                         add_own(&mut self.own_sum, &mut self.own_n, &tv.own, path.len());
                         self.paths.truncate(start);
@@ -615,12 +812,20 @@ impl Searcher {
                     let gbase = globals.len();
                     globals.resize(gbase + GLOBALS, 0.0);
                     let legal = features::encode_into(&scratch, &mut planes[base..], &mut globals[gbase..]);
+                    let sym = if opts.symmetry {
+                        let s = self.sym_rng.gen_index(features::SYMMETRIES) as u8;
+                        features::sym_planes(n, s, &mut planes[base..], &mut self.sym_buf);
+                        s
+                    } else {
+                        0
+                    };
                     let moves = leaf_moves(&scratch, legal, opts);
                     self.pending.push(PendingLeaf {
                         path_start: start as u32,
                         path_len: (self.paths.len() - start) as u32,
                         key: scratch.position_key(),
                         moves,
+                        sym,
                     });
                     leaves += 1;
                 }
@@ -640,10 +845,25 @@ impl Searcher {
         for (leaf, head) in pending.iter().zip(heads) {
             let path = &self.paths[leaf.path_start as usize..(leaf.path_start + leaf.path_len) as usize];
             let idx = *path.last().unwrap();
-            let util = utility(head.win, head.score, opts.score_utility);
-            expand(&mut self.nodes, idx, leaf.key, &leaf.moves, &head.policy_logits, util);
+            if self.root_score_pending && path.len() == 1 {
+                self.root_score = head.score;
+                self.root_score_pending = false;
+            }
+            let util = Util { su: opts.score_utility, dyn_score: opts.dyn_score, root_score: self.root_score }
+                .at(head.win, head.score, path.len() - 1);
+            let unsym;
+            let (logits, own): (&[f32], &[f32]) = if leaf.sym != 0 {
+                unsym = (
+                    features::sym_inverse(self.n, leaf.sym, &head.policy_logits),
+                    features::sym_inverse(self.n, leaf.sym, &head.ownership),
+                );
+                (&unsym.0, &unsym.1)
+            } else {
+                (&head.policy_logits, &head.ownership)
+            };
+            expand(&mut self.nodes, idx, leaf.key, &leaf.moves, logits, util);
             backup(&mut self.nodes, path, root, util, head.win, head.score);
-            add_own(&mut self.own_sum, &mut self.own_n, &head.ownership, path.len());
+            add_own(&mut self.own_sum, &mut self.own_n, own, path.len());
         }
         if pending.len() > heads.len() {
             for leaf in &pending[heads.len()..] {
@@ -691,10 +911,13 @@ impl Searcher {
             err: None,
         }));
         let threads = opts.threads.max(1).min(8);
+        let util = self.util(opts);
+        let seeds: Vec<Option<u64>> =
+            (0..threads).map(|_| if opts.symmetry { Some(self.sym_rng.next_u64()) } else { None }).collect();
         thread::scope(|scope| {
-            for _ in 0..threads {
+            for seed in seeds {
                 let shared = Arc::clone(&shared);
-                scope.spawn(move || worker(shared, board, eval, opts));
+                scope.spawn(move || worker(shared, board, eval, opts, util, seed.map(Rng::new)));
             }
         });
         let mut g = shared.lock().map_err(|_| "search lock".to_string())?;
@@ -776,7 +999,8 @@ impl Searcher {
         let sqrt_n = (root.visits.max(1) as f32).sqrt();
         let q = |c: &Node| 1.0 - c.util_sum / c.visits.max(1) as f32;
         let b = kids[best];
-        let best_s = q(b) + opts.cpuct * b.prior * sqrt_n / (1.0 + b.visits as f32);
+        let cpuct = opts.cpuct_at(root.visits);
+        let best_s = q(b) + cpuct * b.prior * sqrt_n / (1.0 + b.visits as f32);
         for (i, c) in kids.iter().enumerate() {
             if i == best || c.visits == 0 {
                 continue;
@@ -785,7 +1009,7 @@ impl Searcher {
             let gap = best_s - q(c);
             // Fewest visits that keep this child's PUCT value at or below the best's.
             let floor = if gap > 0.0 {
-                (opts.cpuct * c.prior * sqrt_n / gap - 1.0).ceil().max(0.0)
+                (cpuct * c.prior * sqrt_n / gap - 1.0).ceil().max(0.0)
             } else {
                 c.visits as f32
             };
@@ -814,7 +1038,10 @@ fn worker(
     board: &Board,
     eval: &dyn Evaluator,
     opts: &SearchOpts,
+    util: Util,
+    mut sym_rng: Option<Rng>,
 ) {
+    let sel = Sel::new(opts);
     let mut paths: Vec<u32> = Vec::new();
     loop {
         // (path range, leaf board)
@@ -842,14 +1069,14 @@ fn worker(
                 let mut b = board.clone();
                 let root = g.root;
                 let start = paths.len();
-                match descend(&mut g.nodes, root, &mut b, opts.cpuct, opts.fpu_reduction, opts.forced_k, &mut paths) {
+                match descend(&mut g.nodes, root, &mut b, &sel, &mut paths) {
                     Descend::Blocked => {
                         paths.truncate(start);
                         blocked = true;
                         break;
                     }
                     Descend::Terminal => {
-                        let tv = terminal_value(&b, opts.score_utility);
+                        let tv = util.terminal(&b, paths.len() - start - 1);
                         let g = &mut *g;
                         backup(&mut g.nodes, &paths[start..], root, tv.util, tv.win, tv.score);
                         add_own(&mut g.own_sum, &mut g.own_n, &tv.own, paths.len() - start);
@@ -873,7 +1100,7 @@ fn worker(
                 return;
             }
         }
-        let evaled = eval_leaves(eval, opts, &leaves);
+        let evaled = eval_leaves(eval, opts, util, &leaves, sym_rng.as_mut());
         let mut g = match shared.lock() {
             Ok(g) => g,
             Err(_) => return,
@@ -900,7 +1127,7 @@ fn worker(
                             add_own(&mut g.own_sum, &mut g.own_n, &tv.own, path.len());
                         }
                         LeafOut::Net(head, moves) => {
-                            let util = utility(head.win, head.score, opts.score_utility);
+                            let util = util.at(head.win, head.score, path.len() - 1);
                             expand(&mut g.nodes, leaf, b.position_key(), &moves, &head.policy_logits, util);
                             backup(&mut g.nodes, path, root, util, head.win, head.score);
                             add_own(&mut g.own_sum, &mut g.own_n, &head.ownership, path.len());
@@ -923,17 +1150,21 @@ enum LeafOut {
 fn eval_leaves(
     eval: &dyn Evaluator,
     opts: &SearchOpts,
+    util: Util,
     leaves: &[(usize, usize, Board)],
+    mut sym_rng: Option<&mut Rng>,
 ) -> Result<Vec<LeafOut>, String> {
+    let mut syms = Vec::new();
+    let mut buf = Vec::new();
     let mut out: Vec<Option<LeafOut>> = Vec::with_capacity(leaves.len());
     let mut masks = Vec::new();
     let mut net_idx = Vec::new();
     let mut planes = Vec::new();
     let mut globals = Vec::new();
     let mut n = 0usize;
-    for (i, (_, _, b)) in leaves.iter().enumerate() {
+    for (i, (s, t, b)) in leaves.iter().enumerate() {
         if b.game_over() {
-            out.push(Some(LeafOut::Terminal(terminal_value(b, opts.score_utility))));
+            out.push(Some(LeafOut::Terminal(util.terminal(b, t - s - 1))));
         } else {
             n = b.n();
             let base = planes.len();
@@ -941,6 +1172,15 @@ fn eval_leaves(
             let gbase = globals.len();
             globals.resize(gbase + GLOBALS, 0.0);
             let legal = features::encode_into(b, &mut planes[base..], &mut globals[gbase..]);
+            let sym = match sym_rng.as_deref_mut() {
+                Some(r) => {
+                    let s = r.gen_index(features::SYMMETRIES) as u8;
+                    features::sym_planes(n, s, &mut planes[base..], &mut buf);
+                    s
+                }
+                None => 0,
+            };
+            syms.push(sym);
             masks.push(leaf_moves(b, legal, opts));
             net_idx.push(i);
             out.push(None);
@@ -951,7 +1191,11 @@ fn eval_leaves(
         if heads.len() != net_idx.len() {
             return Err("evaluator batch length".into());
         }
-        for ((h, &i), m) in heads.into_iter().zip(&net_idx).zip(masks) {
+        for (((mut h, &i), m), &sym) in heads.into_iter().zip(&net_idx).zip(masks).zip(&syms) {
+            if sym != 0 {
+                h.policy_logits = features::sym_inverse(n, sym, &h.policy_logits);
+                h.ownership = features::sym_inverse(n, sym, &h.ownership);
+            }
             out[i] = Some(LeafOut::Net(h, m));
         }
     }
@@ -964,9 +1208,7 @@ fn descend(
     nodes: &mut [Node],
     root: u32,
     board: &mut Board,
-    cpuct: f32,
-    fpu_red: f32,
-    forced_k: f32,
+    sel: &Sel,
     path: &mut Vec<u32>,
 ) -> Descend {
     let start = path.len();
@@ -984,8 +1226,7 @@ fn descend(
         if !nodes[node as usize].expanded {
             return Descend::Leaf;
         }
-        let fk = if node == root { forced_k } else { 0.0 };
-        match select_score(nodes, node, cpuct, fpu_red, fk) {
+        match select_score(nodes, node, sel, node == root) {
             None => {
                 undo_vl(nodes, &path[start..], root);
                 return Descend::Blocked;
@@ -1004,7 +1245,7 @@ fn descend(
     }
 }
 
-fn select_score(nodes: &[Node], parent: u32, cpuct: f32, fpu_red: f32, forced_k: f32) -> Option<u32> {
+fn select_score(nodes: &[Node], parent: u32, sel: &Sel, is_root: bool) -> Option<u32> {
     let p = &nodes[parent as usize];
     if p.nch == 0 {
         return None;
@@ -1027,7 +1268,12 @@ fn select_score(nodes: &[Node], parent: u32, cpuct: f32, fpu_red: f32, forced_k:
     if !any {
         return None;
     }
-    let fpu = p.nn_util - fpu_red * mass.sqrt();
+    let (fpu_red, forced_k) = if is_root { (sel.fpu_root, sel.forced_k) } else { (sel.fpu_red, 0.0) };
+    // FPU base: the parent's network utility, or (fpu_parent_avg) its mean backed-up
+    // utility once it has more than its own evaluation.
+    let fpu_base = if sel.fpu_parent_avg && p.visits > 1 { p.util_sum / p.visits as f32 } else { p.nn_util };
+    let fpu = fpu_base - fpu_red * mass.sqrt();
+    let cpuct = cpuct_at(sel.cpuct, sel.cpuct_log, sel.cpuct_base, p.visits);
     let sqrt_n = (p.visits.max(1) as f32).sqrt();
     let force_scale = forced_k * total as f32;
     let mut best_s = f32::NEG_INFINITY;
@@ -1774,6 +2020,7 @@ mod tuning_tests {
                 lcb: true,
                 lcb_z: 2.5,
                 lcb_min_frac: 0.25,
+                ..SearchTuning::default()
             }
         );
         assert!(warns.is_empty(), "{warns:?}");
@@ -1907,5 +2154,280 @@ mod lcb_tests {
         let argmax = select_move(&r.moves, 0.0, &mut rng2);
         let off = SearchOpts { visits: 100, ..SearchOpts::default() };
         assert_eq!(select_final_move(&r.moves, 0.0, &off, &mut rng2), argmax);
+    }
+}
+
+#[cfg(test)]
+mod kata_tests {
+    use super::*;
+
+    fn map<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k: &str| pairs.iter().find(|(name, _)| *name == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn new_knobs_parse_and_default_off() {
+        let (t, warns) = SearchTuning::parse(|_| None);
+        assert!(warns.is_empty());
+        assert_eq!((t.cpuct_log, t.cpuct_base, t.fpu_parent_avg, t.fpu_root, t.symmetry, t.dyn_score),
+            (0.0, CPUCT_BASE, false, None, false, 0.0));
+        let d = SearchOpts::default();
+        assert_eq!((d.cpuct_log, d.cpuct_base, d.fpu_parent_avg, d.fpu_root, d.symmetry, d.dyn_score),
+            (0.0, CPUCT_BASE, false, None, false, 0.0));
+        let (t, warns) = SearchTuning::parse(map(&[
+            ("GONTRAIN_CPUCT_LOG", "0.45"),
+            ("GONTRAIN_CPUCT_BASE", "1000"),
+            ("GONTRAIN_FPU_PARENT_AVG", "ON"),
+            ("GONTRAIN_FPU_ROOT", "0.1"),
+            ("GONTRAIN_SYMMETRY", "1"),
+            ("GONTRAIN_DYN_SCORE", "0.15"),
+        ]));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!((t.cpuct_log, t.cpuct_base, t.fpu_parent_avg, t.fpu_root, t.symmetry, t.dyn_score),
+            (0.45, 1000.0, true, Some(0.1), true, 0.15));
+        let (t, warns) = SearchTuning::parse(map(&[
+            ("GONTRAIN_CPUCT_LOG", "-1"),
+            ("GONTRAIN_CPUCT_BASE", "0"),
+            ("GONTRAIN_FPU_PARENT_AVG", "yes"),
+            ("GONTRAIN_FPU_ROOT", "-0.2"),
+            ("GONTRAIN_SYMMETRY", "x"),
+            ("GONTRAIN_DYN_SCORE", "nan"),
+        ]));
+        assert_eq!(t, SearchTuning::default());
+        assert_eq!(warns.len(), 6, "{warns:?}");
+        let line = SearchOpts::default().tuning_line();
+        assert!(line.ends_with("cpuct_log=off fpu_base=nn fpu_root=same sym=off dyn_score=off"), "{line}");
+    }
+
+    #[test]
+    fn cpuct_grows_with_log_of_parent_visits() {
+        let o = SearchOpts::default();
+        assert_eq!(o.cpuct_at(0), o.cpuct);
+        assert_eq!(o.cpuct_at(100_000), o.cpuct, "off: constant");
+        let o = SearchOpts { cpuct_log: 0.5, cpuct_base: 500.0, ..SearchOpts::default() };
+        assert_eq!(o.cpuct_at(0), o.cpuct);
+        let want = o.cpuct + 0.5 * (1500.0f32 / 500.0).ln();
+        assert!((o.cpuct_at(1000) - want).abs() < 1e-6);
+    }
+
+    /// parent (nn_util 0.9, mean backed-up utility 0.3), child 1 visited with q = 0.5,
+    /// child 2 unvisited. Equal priors; a tiny cpuct makes q decide.
+    fn fpu_tree() -> Vec<Node> {
+        let mut p = Node::child(PASS, 1.0);
+        p.expanded = true;
+        p.first = 1;
+        p.nch = 2;
+        p.nn_util = 0.9;
+        p.visits = 11;
+        p.util_sum = 0.3 * 11.0;
+        let mut c0 = Node::child(0, 0.5);
+        c0.visits = 10;
+        c0.util_sum = 0.5 * 10.0;
+        c0.expanded = true;
+        let c1 = Node::child(1, 0.5);
+        vec![p, c0, c1]
+    }
+
+    #[test]
+    fn fpu_parent_average_and_root_reduction() {
+        let nodes = fpu_tree();
+        let base = SearchOpts { cpuct: 0.01, fpu_reduction: 0.0, ..SearchOpts::default() };
+        // Off: FPU = nn_util 0.9 beats q 0.5, so the unvisited child.
+        assert_eq!(select_score(&nodes, 0, &Sel::new(&base), false), Some(2));
+        assert_eq!(select_score(&nodes, 0, &Sel::new(&base), true), Some(2));
+        // Parent average 0.3 < 0.5: the visited child.
+        let avg = SearchOpts { fpu_parent_avg: true, ..base.clone() };
+        assert_eq!(select_score(&nodes, 0, &Sel::new(&avg), false), Some(1));
+        // A parent with only its own evaluation falls back to nn_util.
+        let mut one = fpu_tree();
+        one[0].visits = 1;
+        one[0].util_sum = 0.3;
+        assert_eq!(select_score(&one, 0, &Sel::new(&avg), false), Some(2));
+        // Root-only reduction: 0.9 - 0.8 * sqrt(0.5) < 0.5 at the root, unchanged below.
+        let root = SearchOpts { fpu_root: Some(0.8), ..base.clone() };
+        assert_eq!(select_score(&nodes, 0, &Sel::new(&root), true), Some(1));
+        assert_eq!(select_score(&nodes, 0, &Sel::new(&root), false), Some(2));
+    }
+
+    #[test]
+    fn dynamic_score_utility_is_consistent_across_plies() {
+        let u = Util { su: 0.1, dyn_score: 0.2, root_score: 3.0 };
+        for &(w, s) in &[(0.7f32, 5.0f32), (0.2, -8.0), (0.5, 3.0)] {
+            for d in 0..4 {
+                let here = u.at(w, s, d);
+                let parent = u.at(1.0 - w, -s, d + 1);
+                assert!((1.0 - here - parent).abs() < 1e-6, "w {w} s {s} d {d}");
+            }
+        }
+        // At the root's own score the dynamic term vanishes (root view, and the
+        // opponent's view one ply down).
+        assert!((u.at(0.6, 3.0, 0) - utility(0.6, 3.0, 0.1)).abs() < 1e-7);
+        assert!((u.at(0.6, -3.0, 1) - utility(0.6, -3.0, 0.1)).abs() < 1e-7);
+        let off = Util { dyn_score: 0.0, ..u };
+        assert_eq!(off.at(0.6, 9.0, 1), utility(0.6, 9.0, 0.1));
+    }
+
+    /// Constant heads with a fixed score.
+    struct Scored(f32);
+    impl Evaluator for Scored {
+        fn evaluate(&self, n: usize, _p: &[f32], g: &[f32]) -> Result<Vec<HeadOut>, String> {
+            let n2 = n * n;
+            Ok((0..g.len() / GLOBALS)
+                .map(|_| HeadOut { policy_logits: vec![0.0; n2 + 1], win: 0.5, score: self.0, ownership: vec![0.0; n2] })
+                .collect())
+        }
+        fn name(&self) -> &str {
+            "scored"
+        }
+    }
+
+    #[test]
+    fn root_score_comes_from_the_root_eval_then_the_reused_tree() {
+        let mut b = Board::new(5, 7.5);
+        let mut s = Searcher::new();
+        let mut rng = Rng::new(3);
+        let o = SearchOpts { visits: 60, dyn_score: 0.3, ..SearchOpts::default() };
+        let r = s.search(&b, &Scored(2.5), &o, &mut rng).unwrap();
+        assert_eq!(s.root_score, 2.5, "fresh root: its network score");
+        let mv = select_move(&r.moves, 0.0, &mut rng);
+        b.play(mv).unwrap();
+        s.advance(mv);
+        s.begin(&b, &o, &mut rng);
+        let root = &s.nodes[s.root as usize];
+        assert_eq!(s.root_score, root.score_sum / root.visits as f32, "reused tree: its mean");
+        // Fixed during the search even though backups change the mean.
+        let fixed = s.root_score;
+        let r2 = s.search(&b, &Scored(2.5), &o, &mut rng).unwrap();
+        assert!(r2.root_visits > 60);
+        assert_eq!(s.root_score, fixed);
+    }
+
+    /// Equivariant fake net: each point's logit depends only on its own planes and
+    /// the stone counts of its 4 neighbours; win/score/ownership are invariant or
+    /// per point. Evaluating under any symmetry and mapping back changes nothing.
+    struct Equi;
+    impl Evaluator for Equi {
+        fn evaluate(&self, n: usize, planes: &[f32], g: &[f32]) -> Result<Vec<HeadOut>, String> {
+            let n2 = n * n;
+            let per = PLANES * n2;
+            Ok((0..g.len() / GLOBALS)
+                .map(|i| {
+                    let x = &planes[i * per..(i + 1) * per];
+                    let mut l = vec![-1.0; n2 + 1];
+                    let mut own = vec![0.0; n2];
+                    let mut diff = 0i32;
+                    for p in 0..n2 {
+                        let mut v = 0.0;
+                        for pl in 1..PLANES {
+                            v += x[pl * n2 + p] * (pl as f32 * 0.37);
+                        }
+                        let (r, c) = (p / n, p % n);
+                        let mut nb = 0i32;
+                        let nbrs = [(r.wrapping_sub(1), c), (r + 1, c), (r, c.wrapping_sub(1)), (r, c + 1)];
+                        for (rr, cc) in nbrs {
+                            if rr < n && cc < n {
+                                nb += x[n2 + rr * n + cc] as i32 * 2 + x[2 * n2 + rr * n + cc] as i32;
+                            }
+                        }
+                        l[p] = v + 0.25 * nb as f32;
+                        own[p] = x[n2 + p] - x[2 * n2 + p];
+                        diff += own[p] as i32;
+                    }
+                    HeadOut { policy_logits: l, win: 0.5 + 0.03 * diff as f32, score: diff as f32, ownership: own }
+                })
+                .collect())
+        }
+        fn name(&self) -> &str {
+            "equi"
+        }
+    }
+
+    fn lopsided() -> Board {
+        let mut b = Board::new(7, 7.5);
+        for p in [9u16, 33, 16, 36, 25, 12] {
+            b.play(p).unwrap();
+        }
+        b
+    }
+
+    #[test]
+    fn symmetry_is_invisible_to_an_equivariant_net() {
+        let b = lopsided();
+        // Single-threaded: the multi-threaded search's interleaving is not reproducible.
+        {
+            let off = SearchOpts { visits: 200, ..SearchOpts::default() };
+            let on = SearchOpts { symmetry: true, ..off.clone() };
+            let r0 = Searcher::new().search(&b, &Equi, &off, &mut Rng::new(9)).unwrap();
+            let r1 = Searcher::new().search(&b, &Equi, &on, &mut Rng::new(9)).unwrap();
+            assert_eq!(r0.moves.len(), r1.moves.len());
+            for (a, c) in r0.moves.iter().zip(&r1.moves) {
+                assert_eq!((a.mv, a.visits), (c.mv, c.visits));
+                assert_eq!(a.prior.to_bits(), c.prior.to_bits());
+                assert_eq!(a.util_sum.to_bits(), c.util_sum.to_bits());
+            }
+            assert_eq!(r0.winrate, r1.winrate);
+            assert_eq!(r0.ownership, r1.ownership);
+            assert_eq!(r0.nodes, r1.nodes);
+        }
+    }
+
+    /// Logit peak on point 0 regardless of the input: not equivariant.
+    struct Corner;
+    impl Evaluator for Corner {
+        fn evaluate(&self, n: usize, _p: &[f32], g: &[f32]) -> Result<Vec<HeadOut>, String> {
+            let n2 = n * n;
+            Ok((0..g.len() / GLOBALS)
+                .map(|_| {
+                    let mut l = vec![0.0; n2 + 1];
+                    l[0] = 5.0;
+                    let mut own = vec![0.0; n2];
+                    own[0] = 1.0;
+                    HeadOut { policy_logits: l, win: 0.5, score: 0.0, ownership: own }
+                })
+                .collect())
+        }
+        fn name(&self) -> &str {
+            "corner"
+        }
+    }
+
+    #[test]
+    fn symmetry_is_applied_and_reproducible() {
+        let b = Board::new(7, 7.5);
+        let on = SearchOpts { visits: 150, symmetry: true, ..SearchOpts::default() };
+        let mut s = Searcher::new();
+        let r = s.search(&b, &Corner, &on, &mut Rng::new(4)).unwrap();
+        // Which corner gets the peak prior varies from node to node.
+        let corners = [0u16, 6, 42, 48];
+        let mut peaks = std::collections::BTreeSet::new();
+        for n in s.nodes.iter().filter(|n| n.expanded && !n.terminal && n.nch > 0) {
+            let best = n.kids().max_by(|&a, &c| s.nodes[a as usize].prior.total_cmp(&s.nodes[c as usize].prior)).unwrap();
+            // (When the mapped corner is occupied every logit ties; skip those.)
+            if s.nodes[best as usize].prior > 0.5 {
+                peaks.insert(s.nodes[best as usize].mv);
+            }
+        }
+        assert!(peaks.len() > 1, "peaks {peaks:?}");
+        assert!(peaks.iter().all(|m| corners.contains(m)), "peaks {peaks:?}");
+        // Ownership is mapped back too: only corners own anything.
+        for (p, &o) in r.ownership.iter().enumerate() {
+            assert!(o == 0.0 || corners.contains(&(p as u16)), "point {p} owns {o}");
+        }
+        // Same seed, same search.
+        let r2 = Searcher::new().search(&b, &Corner, &on, &mut Rng::new(4)).unwrap();
+        assert_eq!(
+            r.moves.iter().map(|m| (m.mv, m.visits)).collect::<Vec<_>>(),
+            r2.moves.iter().map(|m| (m.mv, m.visits)).collect::<Vec<_>>()
+        );
+        // Off: the peak is always point 0.
+        let off = SearchOpts { symmetry: false, ..on.clone() };
+        let mut s = Searcher::new();
+        s.search(&b, &Corner, &off, &mut Rng::new(4)).unwrap();
+        for n in s.nodes.iter().filter(|n| n.expanded && !n.terminal && n.nch > 0) {
+            if let Some(c0) = n.kids().find(|&c| s.nodes[c as usize].mv == 0) {
+                let p0 = s.nodes[c0 as usize].prior;
+                assert!(n.kids().all(|c| s.nodes[c as usize].prior <= p0));
+            }
+        }
     }
 }

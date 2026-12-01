@@ -1,5 +1,16 @@
-//! Match two engines. Colours alternate. The first two plies are sampled from
-//! the visit distribution at temperature 1; later plies are the visit argmax.
+//! Match two engines. Colours alternate. The first `--opening-plies` plies
+//! (default 2) are sampled from an internal seat's own visit distribution at
+//! temperature 1 (a GTP seat never randomises); later plies are the visit argmax.
+//!
+//! `--paired-openings on` replaces that: the runner itself samples each opening
+//! (`--opening-plies` K plies at temperature 1 from a `--opening-visits` search
+//! with A's evaluator if A is internal, else B's, else uniformly random legal
+//! non-pass non-own-eye moves; an opening with a pass or that ends the game is
+//! resampled), and plays it in two games with colours swapped (games 2i and
+//! 2i+1; with an odd `--games` the last opening is used once). The opening moves
+//! go to both seats through the normal `play` path; no temperature after them.
+//! The summary then adds `openings N` and `openings=N` (distinct openings) to the
+//! `RESULT` line.
 //!
 //! `--a` and `--b` are `uniform`, `cpu:net.gtnn`, `server:<socket>` (a GPU eval
 //! server, one per net), or `gtp:<command line>`.
@@ -18,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use crate::board::{Board, BLACK};
+use crate::board::{Board, BLACK, PASS};
 use crate::cli::{self, Args};
 use crate::coord::{self, to_gtp};
 use crate::eval::{self, Evaluator};
@@ -38,7 +49,23 @@ pub struct Config {
     pub out_dir: PathBuf,
     /// Games played at once (see the module docs).
     pub parallel: usize,
+    /// Plies sampled at temperature 1 (by the seat itself; or, with
+    /// `paired_openings`, the length of each generated opening).
+    pub opening_plies: usize,
+    /// Generate each opening in the runner and play it twice, colours swapped.
+    pub paired_openings: bool,
+    /// Visits of the opening-sampling search (paired openings only).
+    pub opening_visits: u32,
 }
+
+/// Default `--opening-plies`.
+pub const OPENING_PLIES: usize = 2;
+/// Default `--opening-visits`.
+pub const OPENING_VISITS: u32 = 32;
+/// Mixed into `--seed` for the opening generator's own RNG stream.
+const OPENING_SEED: u64 = 0x0FE2_11A6_5EED_0001;
+/// Resample limit per opening.
+const OPENING_TRIES: usize = 200;
 
 /// Default `--parallel-games` for a pair of seat specs.
 pub fn default_parallel(a: &str, b: &str) -> usize {
@@ -62,6 +89,8 @@ pub struct Report {
     pub elo_hi: f64,
     pub mean_margin_a: f64,
     pub sgfs: Vec<PathBuf>,
+    /// Distinct runner-generated openings (0 without `paired_openings`).
+    pub openings: usize,
 }
 
 enum Choice {
@@ -124,6 +153,14 @@ impl<R: Read, W: Write> GtpLink<R, W> {
 }
 
 impl Seat {
+    /// The evaluator of an internal seat.
+    fn evaluator(&self) -> Option<Arc<dyn Evaluator>> {
+        match self {
+            Seat::Cpu(s) => Some(Arc::clone(&s.eval)),
+            Seat::Gtp(_) => None,
+        }
+    }
+
     fn name(&self) -> &str {
         match self {
             Seat::Cpu(s) => &s.name,
@@ -198,6 +235,9 @@ pub fn config_from_args(argv: &[String]) -> Result<Config, String> {
         a: sa,
         b: sb,
         parallel,
+        opening_plies: a.usize("opening-plies", OPENING_PLIES)?,
+        paired_openings: a.bool("paired-openings", false)?,
+        opening_visits: a.u32("opening-visits", OPENING_VISITS)?,
         size: a.usize("size", 9)?,
         games: a.usize("games", 400)?,
         visits: a.u32("visits", 400)?,
@@ -229,6 +269,7 @@ pub fn run(cfg: &Config) -> Result<Report, String> {
     }
     let mut a = open_seat(&cfg.a)?;
     let mut b = open_seat(&cfg.b)?;
+    let openings = gen_openings(cfg, a.evaluator().or_else(|| b.evaluator()))?;
     let mut rng = Rng::new(cfg.seed);
     let mut a_wins = 0usize;
     let mut b_wins = 0usize;
@@ -241,11 +282,10 @@ pub fn run(cfg: &Config) -> Result<Report, String> {
         let finished = play_one(
             &mut a,
             &mut b,
-            cfg.size,
-            cfg.komi,
-            cfg.visits,
+            cfg,
             cfg.threads,
             a_black,
+            openings.get(i / 2).map(Vec::as_slice),
             &mut rng,
         )?;
         match finished.winner {
@@ -275,7 +315,7 @@ pub fn run(cfg: &Config) -> Result<Report, String> {
         );
         sgfs.push(path);
     }
-    Ok(summarize(cfg, a_wins, b_wins, draws, margin_sum, scored, sgfs))
+    Ok(summarize(cfg, a_wins, b_wins, draws, margin_sum, scored, sgfs, &openings))
 }
 
 fn summarize(
@@ -286,6 +326,7 @@ fn summarize(
     margin_sum: f64,
     scored: usize,
     sgfs: Vec<PathBuf>,
+    openings: &[Vec<u16>],
 ) -> Report {
     let points = a_wins as f64 + 0.5 * draws as f64;
     let (elo, elo_lo, elo_hi) = elo_interval(points, cfg.games as f64);
@@ -300,6 +341,7 @@ fn summarize(
         elo_hi,
         mean_margin_a: if scored == 0 { 0.0 } else { margin_sum / scored as f64 },
         sgfs,
+        openings: openings.iter().collect::<std::collections::BTreeSet<_>>().len(),
     }
 }
 
@@ -334,6 +376,8 @@ fn run_parallel(cfg: &Config) -> Result<Report, String> {
     }
     let ea = shared_eval(&cfg.a, parallel)?;
     let eb = shared_eval(&cfg.b, parallel)?;
+    let openings = gen_openings(cfg, ea.clone().or_else(|| eb.clone()))?;
+    let openings = &openings;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: Mutex<Vec<Option<(Finished, PathBuf)>>> = Mutex::new((0..cfg.games).map(|_| None).collect());
     let error: Mutex<Option<String>> = Mutex::new(None);
@@ -356,7 +400,8 @@ fn run_parallel(cfg: &Config) -> Result<Report, String> {
                         }
                         let mut rng = Rng::new(cfg.seed.wrapping_add((i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
                         let a_black = i % 2 == 0;
-                        let f = play_one(&mut a, &mut b, cfg.size, cfg.komi, cfg.visits, threads, a_black, &mut rng)?;
+                        let opening = openings.get(i / 2).map(Vec::as_slice);
+                        let f = play_one(&mut a, &mut b, cfg, threads, a_black, opening, &mut rng)?;
                         let path = cfg.out_dir.join(format!("game_{:03}.sgf", i + 1));
                         write_sgf(
                             &path,
@@ -400,7 +445,87 @@ fn run_parallel(cfg: &Config) -> Result<Report, String> {
         }
         sgfs.push(path);
     }
-    Ok(summarize(cfg, a_wins, b_wins, draws, margin_sum, scored, sgfs))
+    Ok(summarize(cfg, a_wins, b_wins, draws, margin_sum, scored, sgfs, openings))
+}
+
+/// The runner-generated openings, one per pair of games (empty unless
+/// `paired_openings`). Sampled from `eval` (the first internal seat's evaluator)
+/// or, with two GTP seats, uniformly. Its own RNG stream, so the result does not
+/// depend on `--parallel-games`.
+fn gen_openings(cfg: &Config, eval: Option<Arc<dyn Evaluator>>) -> Result<Vec<Vec<u16>>, String> {
+    if !cfg.paired_openings {
+        return Ok(Vec::new());
+    }
+    let mut rng = Rng::new(cfg.seed ^ OPENING_SEED);
+    let mut searcher = Searcher::new();
+    let mut out = Vec::with_capacity(cfg.games.div_ceil(2));
+    for _ in 0..cfg.games.div_ceil(2) {
+        let mut tries = 0;
+        loop {
+            if let Some(o) = sample_opening(cfg, eval.as_deref(), &mut searcher, &mut rng)? {
+                out.push(o);
+                break;
+            }
+            tries += 1;
+            if tries >= OPENING_TRIES {
+                return Err(format!(
+                    "paired openings: no {}-ply opening without a pass or game end in {OPENING_TRIES} tries",
+                    cfg.opening_plies
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One candidate opening; `None` if it contains a pass or ends the game.
+fn sample_opening(
+    cfg: &Config,
+    eval: Option<&dyn Evaluator>,
+    searcher: &mut Searcher,
+    rng: &mut Rng,
+) -> Result<Option<Vec<u16>>, String> {
+    searcher.clear();
+    let mut board = Board::new(cfg.size, cfg.komi);
+    let mut moves = Vec::with_capacity(cfg.opening_plies);
+    for _ in 0..cfg.opening_plies {
+        let mv = match eval {
+            Some(e) => {
+                let opts = SearchOpts {
+                    visits: cfg.opening_visits.max(1),
+                    threads: 1,
+                    noise: false,
+                    prune_eyes: true,
+                    min_pass_ply: (board.n2() / 2) as u16,
+                    batch: mcts::play_batch(),
+                    ..SearchOpts::from_env()
+                };
+                let r = searcher.search(&board, e, &opts, rng)?;
+                let mv = mcts::select_move(&r.moves, 1.0, rng);
+                searcher.advance(mv);
+                mv
+            }
+            None => {
+                let stm = board.to_move();
+                let cands: Vec<u16> = (0..board.n2())
+                    .filter(|&p| board.is_legal(p as u16) && !board.is_true_eye(p, stm))
+                    .map(|p| p as u16)
+                    .collect();
+                if cands.is_empty() {
+                    return Ok(None);
+                }
+                cands[rng.gen_index(cands.len())]
+            }
+        };
+        if mv == PASS || board.play(mv).is_err() {
+            return Ok(None);
+        }
+        moves.push(mv);
+        if board.game_over() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(moves))
 }
 
 fn winner_char(w: Winner) -> &'static str {
@@ -426,26 +551,39 @@ struct Finished {
     margin_a: Option<f32>,
 }
 
+/// One game. With `opening` (paired openings) its moves are played first, sent to
+/// both seats, and no ply is temperature-sampled; otherwise each internal seat
+/// samples its own moves among the first `cfg.opening_plies` plies.
 fn play_one(
     a: &mut Seat,
     b: &mut Seat,
-    size: usize,
-    komi: f32,
-    visits: u32,
+    cfg: &Config,
     threads: usize,
     a_black: bool,
+    opening: Option<&[u16]>,
     rng: &mut Rng,
 ) -> Result<Finished, String> {
+    let (size, komi, visits) = (cfg.size, cfg.komi, cfg.visits);
     a.new_game(size, komi)?;
     b.new_game(size, komi)?;
     let mut board = Board::new(size, komi);
     let mut moves = Vec::new();
     let mut resigned: Option<u8> = None;
     let mut forfeit = false;
+    for &mv in opening.unwrap_or(&[]) {
+        let color = board.to_move();
+        a.note(color, size, mv)?;
+        b.note(color, size, mv)?;
+        board
+            .play(mv)
+            .map_err(|e| format!("opening move {} illegal ({})", to_gtp(size, mv), e.reason()))?;
+        moves.push(mv);
+    }
+    let sample_plies = if opening.is_some() { 0 } else { cfg.opening_plies };
     while !board.game_over() {
         let black_turn = board.to_move() == BLACK;
         let (seat, other): (&mut Seat, &mut Seat) = if black_turn == a_black { (a, b) } else { (b, a) };
-        let opening = board.moves_played() < 2;
+        let opening = (board.moves_played() as usize) < sample_plies;
         let color = board.to_move();
         match seat.choose(&board, opening, visits, threads, rng)? {
             Choice::Move(mv) if !board.is_legal(mv) => {
@@ -525,12 +663,16 @@ pub fn print_report(cfg: &Config, r: &Report) {
     println!("elo {:.1} ± {:.1}", r.elo, pm);
     println!("elo_ci95 {:.1} {:.1}", r.elo_lo, r.elo_hi);
     println!("mean_margin_a {:.2}", r.mean_margin_a);
+    if cfg.paired_openings {
+        println!("openings {}", r.openings);
+    }
     for p in &r.sgfs {
         println!("sgf {}", p.display());
     }
     // Machine-readable summary (DESIGN.md "Testing protocol"); scripts/loop.sh parses this line.
+    let extra = if cfg.paired_openings { format!(" openings={}", r.openings) } else { String::new() };
     println!(
-        "RESULT games={} a_wins={} b_wins={} draws={} score={pct:.2} elo={:.1} ci95={pm:.1}",
+        "RESULT games={} a_wins={} b_wins={} draws={} score={pct:.2} elo={:.1} ci95={pm:.1}{extra}",
         r.games, r.a_wins, r.b_wins, r.draws, r.elo
     );
 }
@@ -750,6 +892,9 @@ mod tests {
             seed: 7,
             out_dir: dir.clone(),
             parallel: 1,
+            opening_plies: OPENING_PLIES,
+            paired_openings: false,
+            opening_visits: OPENING_VISITS,
         })
         .unwrap();
         assert_eq!(report.games, 2);
@@ -817,6 +962,9 @@ mod tests {
             seed: 3,
             out_dir: dir.join("sgf"),
             parallel: 4,
+            opening_plies: OPENING_PLIES,
+            paired_openings: false,
+            opening_visits: OPENING_VISITS,
         };
         let report = run(&cfg).unwrap();
         assert_eq!(report.games, 6);
@@ -831,6 +979,121 @@ mod tests {
         let g1 = fs::read_to_string(&report.sgfs[0]).unwrap();
         assert!(g1.contains(&format!("PB[server:{}]", sa.display())), "{g1}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn cfg(dir: &Path, a: &str, b: &str, games: usize, parallel: usize) -> Config {
+        Config {
+            a: a.into(),
+            b: b.into(),
+            size: 5,
+            games,
+            visits: 8,
+            threads: 1,
+            komi: 7.5,
+            seed: 11,
+            out_dir: dir.to_path_buf(),
+            parallel,
+            opening_plies: OPENING_PLIES,
+            paired_openings: false,
+            opening_visits: OPENING_VISITS,
+        }
+    }
+
+    /// The SGF move list (everything after `RE[...]`).
+    fn sgf_moves(p: &Path) -> String {
+        let t = fs::read_to_string(p).unwrap();
+        let t = t.trim();
+        let re = t.find("RE[").unwrap();
+        let end = re + t[re..].find(']').unwrap() + 1;
+        t[end..].to_string()
+    }
+
+    #[test]
+    fn default_flags_reproduce_the_games_from_before_paired_openings() {
+        // Captured from the engine before --opening-plies / --paired-openings existed
+        // (`match --a uniform --b uniform --size 5 --games 3 --visits 8 --seed 11`).
+        let seq = [
+            ";B[ca];W[ba];B[aa];W[da];B[ea];W[ab];B[bb];W[aa];B[cb];W[db];B[eb];W[ac];B[bc];W[cc];B[dc];W[da];B[db];W[ec];B[ad];W[aa];B[ba];W[ab];B[ac];W[aa];B[ab];W[bd];B[cd];W[dd];B[cc];W[ed];B[ae];W[be];B[ce];W[bd];B[be];W[de];B[];W[])",
+            ";B[aa];W[ba];B[ca];W[da];B[ea];W[ab];B[bb];W[aa];B[cb];W[db];B[eb];W[ac];B[bc];W[cc];B[dc];W[da];B[db];W[ec];B[ad];W[aa];B[ba];W[ab];B[ac];W[aa];B[ab];W[bd];B[cd];W[dd];B[cc];W[ed];B[ae];W[be];B[ce];W[bd];B[be];W[de];B[];W[])",
+            ";B[ba];W[aa];B[ca];W[da];B[ea];W[ab];B[bb];W[cb];B[db];W[eb];B[da];W[ac];B[bc];W[cc];B[dc];W[ec];B[ad];W[aa];B[ab];W[bd];B[ac];W[cd];B[dd];W[ed];B[ae];W[be];B[ce];W[cb];B[cc];W[bd];B[cd];W[de];B[];W[])",
+        ];
+        let par = [
+            ";B[aa];W[ba];B[ca];W[da];B[ea];W[ab];B[bb];W[aa];B[cb];W[db];B[eb];W[ac];B[bc];W[cc];B[dc];W[da];B[db];W[ec];B[ad];W[aa];B[ba];W[ab];B[ac];W[aa];B[ab];W[bd];B[cd];W[dd];B[cc];W[ed];B[ae];W[be];B[ce];W[bd];B[be];W[de];B[];W[])",
+            ";B[aa];W[ba];B[ca];W[da];B[ea];W[ab];B[bb];W[aa];B[cb];W[db];B[eb];W[ac];B[bc];W[cc];B[dc];W[da];B[db];W[ec];B[ad];W[aa];B[ba];W[ab];B[ac];W[aa];B[ab];W[bd];B[cd];W[dd];B[cc];W[ed];B[ae];W[be];B[ce];W[bd];B[be];W[de];B[];W[])",
+            ";B[aa];W[ca];B[ba];W[da];B[ea];W[ab];B[bb];W[cb];B[db];W[eb];B[ac];W[ea];B[ab];W[bc];B[cc];W[dc];B[ec];W[db];B[ad];W[bd];B[cd];W[dd];B[ed];W[ae];B[aa];W[ba];B[ab];W[bb];B[ac];W[ad];B[aa];W[ab];B[be];W[ce];B[cc];W[cd];B[de];W[];B[])",
+        ];
+        let dir = std::env::temp_dir().join(format!("gontrain-match-golden-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for (parallel, want) in [(1usize, &seq), (2, &par)] {
+            let out = dir.join(format!("p{parallel}"));
+            let r = run(&cfg(&out, "uniform", "uniform", 3, parallel)).unwrap();
+            assert_eq!(r.openings, 0);
+            for (p, w) in r.sgfs.iter().zip(want.iter()) {
+                assert_eq!(sgf_moves(p), *w, "parallel {parallel}: {}", p.display());
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paired_openings_repeat_with_colours_swapped() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("gontrain-match-paired-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("b.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || eval::serve_mock(l, 0.1));
+        let b = format!("server:{}", sock.display());
+        let k = 3usize;
+        let mut runs = Vec::new();
+        for parallel in [1usize, 3] {
+            let mut c = cfg(&dir.join(format!("p{parallel}")), "uniform", &b, 5, parallel);
+            c.paired_openings = true;
+            c.opening_plies = k;
+            c.opening_visits = 8;
+            let r = run(&c).unwrap();
+            assert_eq!(r.games, 5);
+            assert!((1..=3).contains(&r.openings), "{}", r.openings);
+            let firsts: Vec<Vec<String>> = r
+                .sgfs
+                .iter()
+                .map(|p| {
+                    let m = sgf_moves(p);
+                    m.split(';').skip(1).take(k).map(str::to_string).collect()
+                })
+                .collect();
+            for (i, f) in firsts.iter().enumerate() {
+                assert_eq!(f.len(), k);
+                assert!(f.iter().all(|m| !m.ends_with("[]") && !m.ends_with("[])")), "no pass: {f:?}");
+                let t = fs::read_to_string(&r.sgfs[i]).unwrap();
+                // A is Black in games 2i, B in games 2i + 1.
+                let a_black = t.contains("PB[uniform]");
+                assert_eq!(a_black, i % 2 == 0, "game {}", i + 1);
+            }
+            for pair in 0..2 {
+                assert_eq!(firsts[2 * pair], firsts[2 * pair + 1], "pair {pair}");
+            }
+            runs.push(firsts);
+        }
+        // The openings do not depend on --parallel-games.
+        assert_eq!(runs[0], runs[1]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_flags_parse() {
+        let argv: Vec<String> = ["--a", "uniform", "--b", "uniform"].iter().map(|s| s.to_string()).collect();
+        let c = config_from_args(&argv).unwrap();
+        assert_eq!((c.opening_plies, c.paired_openings, c.opening_visits), (2, false, 32));
+        let argv: Vec<String> = [
+            "--a", "uniform", "--b", "uniform", "--opening-plies", "6", "--paired-openings", "on", "--opening-visits", "64",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let c = config_from_args(&argv).unwrap();
+        assert_eq!((c.opening_plies, c.paired_openings, c.opening_visits), (6, true, 64));
     }
 
     #[test]

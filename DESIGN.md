@@ -139,6 +139,31 @@ One file per (self-play run, board size); written in chunks named `sp_<run>_<N>_
   one batch of leaves from all of them per evaluator call (one socket round trip per round for `server:`).
 - Batched leaf evaluation; evaluator is either `cpu:<net.gtnn>` (built-in Rust inference) or `server:<unix socket>` (GPU server).
 
+### Search tuning knobs
+
+Every play path (`match` seats, `gtp`, `serve`, `selfplay`) builds its search options on `SearchOpts::from_env()`, so these
+environment variables change the search without a rebuild. Parsed once per process; an invalid value prints one
+`gontrain: ignoring ...` warning and keeps the default. `match`, `gtp`, `serve` and `selfplay` print the effective values
+on one `search: ...` stderr line. Unset = today's search, bit for bit (`bench` always uses the compiled-in defaults).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `GONTRAIN_CPUCT` | 0.8 | PUCT exploration constant (> 0). |
+| `GONTRAIN_FPU` | 0.2 | FPU reduction: unvisited child's q = FPU base − FPU · sqrt(visited policy mass) (≥ 0). |
+| `GONTRAIN_SCORE_UTILITY` | 0.1 | Static score term `su · tanh(score/20)` in the utility (≥ 0). |
+| `GONTRAIN_BATCH` | 2 play / 8 self-play | Leaves gathered per evaluator call (≥ 1). |
+| `GONTRAIN_LCB` | off | `on|off`: LCB final-move selection at temperature 0 (play only). |
+| `GONTRAIN_LCB_Z`, `GONTRAIN_LCB_MIN_FRAC` | 1.96, 0.1 | LCB z multiplier; visit floor as a fraction of the most-visited child. |
+| `GONTRAIN_CPUCT_LOG` | 0 (off) | KataGo cpuct growth: `cpuct + CPUCT_LOG · ln((parent_visits + BASE) / BASE)`, in selection and policy-target pruning (≥ 0). |
+| `GONTRAIN_CPUCT_BASE` | 500 | `BASE` above (> 0). |
+| `GONTRAIN_FPU_PARENT_AVG` | off | `on|off`: FPU base = the parent's mean backed-up utility (its own view; the network utility while it has 1 visit) instead of its network utility. |
+| `GONTRAIN_FPU_ROOT` | unset | FPU reduction at the root only (≥ 0); unset = `GONTRAIN_FPU`. KataGo uses a smaller one at the root. |
+| `GONTRAIN_SYMMETRY` | off | `on|off`: each leaf is evaluated under a random one of the 8 board symmetries (planes transformed before batching, policy and ownership mapped back; pass and globals unchanged). Works for every evaluator; drawn from the search RNG, so a fixed seed is reproducible (single-threaded search). |
+| `GONTRAIN_DYN_SCORE` | 0 (off) | Dynamic score utility: adds `DYN · tanh((score − root_score) / 10)`, `root_score` = the root's mean score (root view, sign-flipped per ply), taken at the start of each search (reused tree, else the root's network eval) and fixed during it (≥ 0). |
+
+Utilities here are on [0, 1] (KataGo: [−1, 1]), so KataGo utility-scale constants (score utility, dynamic score) halve;
+e.g. KataGo's `dynamicScoreUtilityFactor 0.3` ≈ `GONTRAIN_DYN_SCORE=0.15`.
+
 ## GPU eval server protocol (`trainer/evalserver.py`, Unix socket)
 
 Request (little-endian): `u32 n, u32 N`, then n × (`f32 C*N*N planes`, `f32 G globals`).
@@ -166,7 +191,13 @@ The server batches across connections, runs fp16 on CUDA, and caps its GPU memor
 - `gontrain mock-evalserver --socket SOCK` answers the eval-server protocol instantly with hash-based heads
   (tests and engine-side profiling without a GPU).
 - `gontrain match` ends with one machine-readable line that `scripts/loop.sh` parses:
-  `RESULT games=G a_wins=W b_wins=L draws=D score=S elo=E ci95=C` (S in %, E/C Elo of A vs B).
+  `RESULT games=G a_wins=W b_wins=L draws=D score=S elo=E ci95=C` (S in %, E/C Elo of A vs B); with
+  `--paired-openings on` it ends with ` openings=N` (distinct openings).
+- Match openings: by default each internal seat samples its own first `--opening-plies` (2) plies at temperature 1; a GTP
+  seat never randomises. `--paired-openings on`: the runner samples each K-ply opening itself (temperature 1 from a
+  `--opening-visits` (32) search with A's evaluator if A is internal, else B's, else uniform random legal non-pass
+  non-own-eye moves; openings with a pass or a game end are resampled) and plays it twice with colours swapped (games 2i
+  and 2i+1), sent to both seats as normal moves, no temperature afterwards. Same openings for any `--parallel-games`.
 - External anchors: GNU Go 3.8 level 10, KataGo small net at fixed visits; reported as Elo with error bars, never from < 200 games.
 
 ## Being a good neighbour on the 5090

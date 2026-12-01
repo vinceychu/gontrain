@@ -85,6 +85,72 @@ pub fn encode_into(board: &Board, planes: &mut [f32], globals: &mut [f32]) -> Po
     legal
 }
 
+/// Number of board symmetries (the dihedral group of the square).
+pub const SYMMETRIES: usize = 8;
+
+/// Where point `p` lands under symmetry `s` (0..8) on an `n`×`n` board: bit 0 flips
+/// rows, bit 1 flips columns, bit 2 transposes (applied in that order). `s = 0` is
+/// the identity.
+#[inline]
+pub fn sym_point(n: usize, s: u8, p: usize) -> usize {
+    let (mut r, mut c) = (p / n, p % n);
+    if s & 1 != 0 {
+        r = n - 1 - r;
+    }
+    if s & 2 != 0 {
+        c = n - 1 - c;
+    }
+    if s & 4 != 0 {
+        std::mem::swap(&mut r, &mut c);
+    }
+    r * n + c
+}
+
+/// Apply symmetry `s` to a per-point vector: `out[sym_point(p)] = v[p]` for the first
+/// N² entries; anything after them (the pass slot of a policy) is copied unchanged.
+/// A vector shorter than N² is returned as is.
+pub fn sym_forward(n: usize, s: u8, v: &[f32]) -> Vec<f32> {
+    let n2 = n * n;
+    let mut out = v.to_vec();
+    if s == 0 || v.len() < n2 {
+        return out;
+    }
+    for p in 0..n2 {
+        out[sym_point(n, s, p)] = v[p];
+    }
+    out
+}
+
+/// Inverse of [`sym_forward`]: `out[p] = v[sym_point(p)]`. Maps a head computed on
+/// symmetry-`s` planes (policy logits, ownership) back to the original board.
+pub fn sym_inverse(n: usize, s: u8, v: &[f32]) -> Vec<f32> {
+    let n2 = n * n;
+    let mut out = v.to_vec();
+    if s == 0 || v.len() < n2 {
+        return out;
+    }
+    for p in 0..n2 {
+        out[p] = v[sym_point(n, s, p)];
+    }
+    out
+}
+
+/// [`sym_forward`] on every plane of an encoded position (`PLANES * N²`, plane-major),
+/// in place; `buf` is scratch.
+pub fn sym_planes(n: usize, s: u8, planes: &mut [f32], buf: &mut Vec<f32>) {
+    let n2 = n * n;
+    if s == 0 || n2 == 0 {
+        return;
+    }
+    for plane in planes.chunks_exact_mut(n2) {
+        buf.clear();
+        buf.extend_from_slice(plane);
+        for p in 0..n2 {
+            plane[sym_point(n, s, p)] = buf[p];
+        }
+    }
+}
+
 /// Bit-pack planes, plane-major, LSB first. Length `ceil(C*N*N/8)`.
 pub fn pack_planes(planes: &[f32]) -> Vec<u8> {
     let mut bytes = vec![0u8; planes.len().div_ceil(8)];
@@ -136,6 +202,59 @@ mod tests {
         for p in 0..16 {
             let legal = b.stone(p) == EMPTY && b.illegal_point(p).is_none();
             assert_eq!(mask_has(&mask, p), legal, "point {p}");
+        }
+    }
+
+    #[test]
+    fn every_symmetry_inverts_and_is_a_distinct_permutation() {
+        for n in [2usize, 5, 9, 19] {
+            let n2 = n * n;
+            // A policy vector with distinct values and a pass slot.
+            let v: Vec<f32> = (0..=n2).map(|i| i as f32 * 0.37 - 3.0).collect();
+            let mut images = Vec::new();
+            for s in 0..SYMMETRIES as u8 {
+                let f = sym_forward(n, s, &v);
+                assert_eq!(sym_inverse(n, s, &f), v, "n {n} s {s}: inverse after forward");
+                assert_eq!(sym_forward(n, s, &sym_inverse(n, s, &v)), v, "n {n} s {s}");
+                assert_eq!(f[n2], v[n2], "pass slot unchanged");
+                let mut seen = vec![false; n2];
+                for p in 0..n2 {
+                    seen[sym_point(n, s, p)] = true;
+                }
+                assert!(seen.iter().all(|&x| x), "n {n} s {s} is a permutation");
+                images.push(f);
+            }
+            assert_eq!(images[0], v, "symmetry 0 is the identity");
+            if n > 1 {
+                for i in 0..images.len() {
+                    for j in i + 1..images.len() {
+                        assert_ne!(images[i], images[j], "n {n}: symmetries {i} and {j} coincide");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symmetric_planes_match_the_symmetric_position() {
+        // Encoding a position and transforming the planes equals encoding the
+        // transformed position (stones, liberties, history, illegal points).
+        let n = 5;
+        let moves = [(0usize, 1usize), (1, 1), (0, 2), (3, 4), (4, 3)];
+        for s in 0..SYMMETRIES as u8 {
+            let mut a = Board::new(n, 7.5);
+            let mut b = Board::new(n, 7.5);
+            for &(r, c) in &moves {
+                let p = r * n + c;
+                a.play(p as u16).unwrap();
+                b.play(sym_point(n, s, p) as u16).unwrap();
+            }
+            let mut fa = encode(&a);
+            let fb = encode(&b);
+            let mut buf = Vec::new();
+            sym_planes(n, s, &mut fa.planes, &mut buf);
+            assert_eq!(fa.planes, fb.planes, "s {s}");
+            assert_eq!(fa.globals, fb.globals);
         }
     }
 
